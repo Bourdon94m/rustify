@@ -9,30 +9,35 @@ use crate::state::Tab;
 
 /// Height of the tab bar of rust-glass.
 const TABS: f32 = 62.0;
+/// Its width with three tabs.
+const TABS_WIDE: f32 = 248.0;
 const MINI: f32 = 64.0;
 const GAP: f32 = 8.0;
 
 impl Rustify {
     /// How much of the bottom of the screen the floating bars cover, and a breath above them.
     pub(crate) fn clearance(&self) -> f32 {
-        self.insets.bottom
-            + GAP
-            + TABS
-            + GAP
-            + if self.playback.current().is_some() {
-                MINI + 12.0
-            } else {
-                0.0
-            }
+        let bars = match self.playback.current() {
+            // On its side there is no height to stack them: they share one line.
+            Some(_) if self.wide => MINI + 12.0,
+            Some(_) => TABS + GAP + MINI + 12.0,
+            None => TABS,
+        };
+        self.insets.bottom + GAP + bars
     }
 
     pub(crate) fn floating_bars(&mut self, ctx: &mut Context) {
         let screen = ctx.screen;
         let bottom = screen.max.y - self.insets.bottom - GAP;
-        let center = vec2(
-            (screen.min.x + self.insets.left + screen.max.x - self.insets.right) * 0.5,
-            bottom - TABS * 0.5,
-        );
+        let left = screen.min.x + self.insets.left + 10.0;
+        let right = screen.max.x - self.insets.right - 10.0;
+        // Side by side, the tab bar stands at the right of the mini player.
+        let beside = self.wide && self.playback.current().is_some();
+        let center = if beside {
+            vec2(right - TABS_WIDE * 0.5, bottom - MINI * 0.5)
+        } else {
+            vec2((left + right) * 0.5, bottom - TABS * 0.5)
+        };
         let tabs = [
             (Icon::Home, "Home"),
             (Icon::Search, "Search"),
@@ -42,16 +47,19 @@ impl Rustify {
         let mut chosen = self.nav.tab as usize;
         let changed = TabBar::new(&mut chosen, &tabs).show_at(ctx, Id::new("tabs"), center);
         // A second press on the tab that is shown goes back to its first page.
-        let area = Rect::from_center_size(center, vec2(248.0, TABS));
+        let area = Rect::from_center_size(center, vec2(TABS_WIDE, TABS));
         let again = ctx.input.released && area.contains(ctx.input.press_origin);
         if changed || again {
             self.nav.select(all[chosen]);
             ctx.request_relayout();
         }
         if self.playback.current().is_some() {
-            let x = screen.min.x + self.insets.left + 10.0;
-            let w = screen.width() - self.insets.left - self.insets.right - 20.0;
-            self.mini_player(ctx, rect(x, bottom - TABS - GAP - MINI, w, MINI));
+            let at = if beside {
+                rect(left, bottom - MINI, right - TABS_WIDE - GAP - left, MINI)
+            } else {
+                rect(left, bottom - TABS - GAP - MINI, right - left, MINI)
+            };
+            self.mini_player(ctx, at);
         }
     }
 
