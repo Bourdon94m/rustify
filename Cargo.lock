@@ -3238,8 +3238,11 @@ dependencies = [
 name = "rustify-mobile"
 version = "0.1.8"
 dependencies = [
+ "image",
+ "jni",
  "png",
  "rust-glass",
+ "rustify-audio",
 ]
 
 [[package]]
