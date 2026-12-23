@@ -27,6 +27,7 @@ log = "0.4"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

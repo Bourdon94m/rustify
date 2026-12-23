@@ -198,6 +198,9 @@ impl Default for Options {
 pub(crate) enum HostEvent {
     Access(accesskit_winit::Event),
     Wake,
+    /// The window insets changed.
+    #[cfg(target_os = "android")]
+    Insets,
 }
 
 impl From<accesskit_winit::Event> for HostEvent {
@@ -373,6 +376,10 @@ struct Host<A: App> {
     peaks: Peaks,
     trace: Option<Trace>,
     window_dark: Option<bool>,
+    #[cfg(target_os = "android")]
+    android: Option<winit::platform::android::activity::AndroidApp>,
+    #[cfg(target_os = "android")]
+    insets: crate::android::WindowInsets,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -434,6 +441,10 @@ fn run_on(el: EventLoop<HostEvent>, options: Options, app: impl App + 'static) -
         peaks: Peaks::default(),
         trace: Trace::open(),
         window_dark: None,
+        #[cfg(target_os = "android")]
+        android: None,
+        #[cfg(target_os = "android")]
+        insets: crate::android::WindowInsets::new(),
     };
     let ran = el.run_app(&mut host).map_err(|e| e.to_string());
     host.app.closed();
@@ -660,7 +671,15 @@ impl<A: App> Host<A> {
         let time = (now - self.start).as_secs_f64();
         #[cfg(target_os = "android")]
         {
-            self.ctx.safe_area = safe_area(&live.window, PhysicalSize { width, height }, ppp);
+            use winit::platform::android::WindowExtAndroid;
+            let r = live.window.content_rect();
+            let layout = [r.left, r.top, r.right, r.bottom, width as i32, height as i32];
+            let changed = std::mem::replace(&mut self.insets.layout, layout) != layout;
+            let [left, top, right, bottom] = self.insets.edges().map(|px| px as f32 / ppp);
+            self.ctx.safe_area = crate::geometry::Insets { top, right, bottom, left };
+            if changed {
+                refresh_insets(&self.insets, self.android.as_ref(), &self.proxy);
+            }
         }
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
         if self.ctx.accessibility() {
@@ -920,6 +939,11 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.run_commands(el);
                 return;
             }
+            #[cfg(target_os = "android")]
+            HostEvent::Insets => {
+                self.redraw = true;
+                return;
+            }
         };
         match ev.window_event {
             W::InitialTreeRequested => self.ctx.set_accessibility(true),
@@ -938,6 +962,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
     }
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        {
+            use winit::platform::android::ActiveEventLoopExtAndroid;
+            self.android = Some(el.android_app().clone());
+            refresh_insets(&self.insets, self.android.as_ref(), &self.proxy);
+        }
         // Android: back from the background, with a new native window.
         if cfg!(target_os = "android") && self.parked.is_some() {
             self.reopen(el);
@@ -987,6 +1017,12 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             let (size, scale) = (l.window.inner_size(), l.window.scale_factor());
             pixels_per_point(size, scale, self.app.zoom(), self.options.min_size).into()
         });
+        // The system bars may have moved.
+        #[cfg(target_os = "android")]
+        if matches!(ev, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(true))
+        {
+            refresh_insets(&self.insets, self.android.as_ref(), &self.proxy);
+        }
         let mut dirty = true;
         let label = match &ev {
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => "press",
@@ -1165,22 +1201,18 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
     }
 }
 
-/// What of the window lies outside the content rectangle of the activity.
+/// Asks Java for the window insets. A change brings a new frame.
 #[cfg(target_os = "android")]
-fn safe_area(window: &Window, size: PhysicalSize<u32>, ppp: f32) -> crate::geometry::Insets {
-    use winit::platform::android::WindowExtAndroid;
-    let r = window.content_rect();
-    // Empty until the activity has been laid out.
-    if r.right <= r.left || r.bottom <= r.top {
-        return Default::default();
-    }
-    let points = |px: i32| px.max(0) as f32 / ppp;
-    crate::geometry::Insets {
-        top: points(r.top),
-        right: points(size.width as i32 - r.right),
-        bottom: points(size.height as i32 - r.bottom),
-        left: points(r.left),
-    }
+fn refresh_insets(
+    insets: &crate::android::WindowInsets,
+    app: Option<&winit::platform::android::activity::AndroidApp>,
+    proxy: &EventLoopProxy<HostEvent>,
+) {
+    let Some(app) = app else { return };
+    let proxy = proxy.clone();
+    insets.refresh(app, move || {
+        let _ = proxy.send_event(HostEvent::Insets);
+    });
 }
 
 /// Center the window on its monitor, smaller if it would not fit.

@@ -647,11 +647,10 @@ impl Context {
     /// status bar, the navigation bar and a display cutout, in points. Keep
     /// controls out of it; backgrounds may fill it. Zero on desktop.
     ///
-    /// On Android it comes from the content rectangle of the activity. An app
-    /// drawing edge to edge, which Android 15 and later force on apps that
-    /// target them, can be told that the whole window is content: the insets
-    /// are then zero although the bars cover it. The soft keyboard is not
-    /// reported.
+    /// On Android it is read from the insets of the window. They arrive a
+    /// moment after the window, so the first frame can see zero. They are read
+    /// again when the window is made, resized or focused, and when the content
+    /// rectangle of the activity changes. The soft keyboard is not reported.
     pub fn safe_area(&self) -> Insets {
         self.safe_area
     }
