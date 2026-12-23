@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use rust_glass::headless::Headless;
 use rust_glass::input::Event;
 use rust_glass::{App, vec2};
-use rustify_mobile::Rustify;
 use rustify_mobile::state::Tab;
+use rustify_mobile::{Insets, Rustify};
 
 /// Pixels per point of the phone rendered.
 const SCALE: f32 = 2.625;
@@ -16,10 +16,19 @@ const SCALE: f32 = 2.625;
 /// Brings the app to the screen to be rendered.
 type Setup = fn(&mut Rustify);
 
+/// A phone on its side: the camera cutout takes room at the left.
+const LANDSCAPE: Insets = Insets {
+    top: 24.0,
+    right: 0.0,
+    bottom: 20.0,
+    left: 48.0,
+};
+
 /// `scroll` turns the wheel over the middle of the page, to show how a page ends.
 fn shot(
     path: PathBuf,
     size: (f32, f32),
+    insets: Insets,
     scroll: bool,
     set: impl FnOnce(&mut Rustify),
 ) -> Result<(), String> {
@@ -30,6 +39,7 @@ fn shot(
     let mut host = Headless::new(w, h, SCALE)?;
     let mut app = Rustify::new();
     app.setup(&mut host.ctx);
+    app.insets = insets;
     set(&mut app);
     host.settle(&mut app, 2.0);
     if scroll {
@@ -78,16 +88,32 @@ fn main() -> Result<(), String> {
             a.nav.queue = true;
         }),
     ];
-    for (size, suffix) in [((412.0, 915.0), ""), ((360.0, 740.0), "-small")] {
+    for (size, insets, suffix) in [
+        ((412.0, 915.0), Insets::PREVIEW, ""),
+        ((360.0, 740.0), Insets::PREVIEW, "-small"),
+        ((915.0, 412.0), LANDSCAPE, "-land"),
+    ] {
         for &(name, set) in screens {
-            shot(dir.join(format!("{name}{suffix}.png")), size, false, set)?;
+            shot(
+                dir.join(format!("{name}{suffix}.png")),
+                size,
+                insets,
+                false,
+                set,
+            )?;
         }
         // The last row of a page has to clear the floating bars.
         for &(name, set) in screens
             .iter()
             .filter(|s| ["home", "library", "detail"].contains(&s.0))
         {
-            shot(dir.join(format!("{name}-end{suffix}.png")), size, true, set)?;
+            shot(
+                dir.join(format!("{name}-end{suffix}.png")),
+                size,
+                insets,
+                true,
+                set,
+            )?;
         }
     }
     Ok(())

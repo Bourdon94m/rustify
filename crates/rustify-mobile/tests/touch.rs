@@ -9,14 +9,20 @@ struct Phone {
     ctx: Context,
     app: Rustify,
     time: f64,
+    size: Vec2,
 }
 
 impl Phone {
     fn new() -> Self {
+        Self::sized(vec2(412.0, 915.0))
+    }
+
+    fn sized(size: Vec2) -> Self {
         let mut phone = Self {
             ctx: Context::new(),
             app: Rustify::new(),
             time: 0.0,
+            size,
         };
         phone.app.setup(&mut phone.ctx);
         phone.wait();
@@ -27,8 +33,7 @@ impl Phone {
         self.time += 1.0 / 60.0;
         let mut events = events;
         for _ in 0..3 {
-            self.ctx
-                .begin_frame(vec2(412.0, 915.0), 1.0, self.time, events);
+            self.ctx.begin_frame(self.size, 1.0, self.time, events);
             self.app.update(&mut self.ctx, &FrameInfo::default());
             self.ctx.end_frame();
             events = &[];
@@ -134,4 +139,28 @@ fn the_clock_runs_only_while_playing() {
     p.app.playback.toggle();
     p.wait();
     assert!((p.app.playback.position - at - 1.5).abs() < 0.1);
+}
+
+#[test]
+fn a_phone_on_its_side_has_its_controls_at_the_right() {
+    let mut p = Phone::sized(vec2(915.0, 412.0));
+    // The tab bar stands beside the mini player.
+    p.tap(858.0, 352.0);
+    assert_eq!(p.app.nav.tab, Tab::Library);
+    p.tap(617.0, 352.0);
+    assert!(p.app.playback.playing && !p.app.nav.player);
+    p.tap(200.0, 352.0);
+    assert!(p.app.nav.player);
+    p.tap(637.0, 298.0);
+    assert!(!p.app.playback.playing);
+    p.tap(751.0, 298.0);
+    assert_eq!(p.app.playback.index, 1);
+    // The queue takes the place of the cover.
+    p.tap(837.0, 60.0);
+    assert!(p.app.nav.queue);
+    let next = p.app.playback.queue[2];
+    p.tap(150.0, 109.0);
+    assert_eq!(p.app.playback.current(), Some(next));
+    p.tap(394.0, 60.0);
+    assert!(!p.app.nav.player);
 }
