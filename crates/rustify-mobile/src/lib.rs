@@ -86,6 +86,8 @@ pub struct Rustify {
     unsaid: bool,
     /// Since when it is on the screen.
     said: Option<f64>,
+    /// Whether we already auto-opened the browser for Spotify login.
+    login_opened: bool,
     /// Another app has the sound for a while.
     interrupted: bool,
     /// What is kept between runs. `None` keeps nothing.
@@ -133,6 +135,29 @@ pub struct Rustify {
     /// Raw cover bytes for detail tracks, used when starting playback.
     pub(crate) detail_track_bytes: Vec<Option<Vec<u8>>>,
     detail_track_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    pub(crate) spotify_library: Option<catalog::LibraryV3>,
+    pub(crate) library_loading: bool,
+    library_loaded_once: bool,
+    library_receiver: Option<Receiver<Result<catalog::LibraryV3, String>>>,
+    pub(crate) library_thumbs: Vec<Option<ImageId>>,
+    library_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    pub(crate) library_filter: usize,
+    pub(crate) browse_cards: Option<Vec<catalog::BrowseCard>>,
+    browse_loading: bool,
+    browse_loaded_once: bool,
+    browse_receiver: Option<Receiver<Result<Vec<catalog::BrowseCard>, String>>>,
+    pub(crate) browse_thumbs: Vec<Option<ImageId>>,
+    browse_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    pub(crate) recent_items: Option<catalog::RecentsPage>,
+    recents_loading: bool,
+    recents_loaded_once: bool,
+    recents_receiver: Option<Receiver<Result<catalog::RecentsPage, String>>>,
+    pub(crate) recents_thumbs: Vec<Option<ImageId>>,
+    recents_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    pub(crate) lyrics: Option<rustify_core::lyrics::Lyrics>,
+    lyrics_uri: String,
+    lyrics_loading: bool,
+    lyrics_receiver: Option<Receiver<Result<rustify_core::lyrics::Lyrics, String>>>,
     pub(crate) audio_quality: usize,
     pub(crate) cache_limit_mb: u32,
     pub(crate) eq_enabled: bool,
@@ -165,6 +190,7 @@ impl Rustify {
             notice: None,
             unsaid: false,
             said: None,
+            login_opened: false,
             interrupted: false,
             keeper: None,
             streaming: None,
@@ -192,6 +218,29 @@ impl Rustify {
             detail_track_thumbs: Vec::new(),
             detail_track_bytes: Vec::new(),
             detail_track_thumb_receiver: None,
+            spotify_library: None,
+            library_loading: false,
+            library_loaded_once: false,
+            library_receiver: None,
+            library_thumbs: Vec::new(),
+            library_thumb_receiver: None,
+            library_filter: 0,
+            browse_cards: None,
+            browse_loading: false,
+            browse_loaded_once: false,
+            browse_receiver: None,
+            browse_thumbs: Vec::new(),
+            browse_thumb_receiver: None,
+            recent_items: None,
+            recents_loading: false,
+            recents_loaded_once: false,
+            recents_receiver: None,
+            recents_thumbs: Vec::new(),
+            recents_thumb_receiver: None,
+            lyrics: None,
+            lyrics_uri: String::new(),
+            lyrics_loading: false,
+            lyrics_receiver: None,
             audio_quality: rustify_core::spclient::audio_quality().index(),
             cache_limit_mb: 512,
             eq_enabled: false,
@@ -222,9 +271,14 @@ impl Rustify {
 
     /// What stands in the way of the music.
     pub fn gate(&self) -> Gate {
-        self.device
+        let g = self
+            .device
             .as_ref()
-            .map_or(Gate::Open, |d| d.gate(&self.playback.library))
+            .map_or(Gate::Open, |d| d.gate(&self.playback.library));
+        if g == Gate::Empty && self.streaming.is_some() {
+            return Gate::Open;
+        }
+        g
     }
 
     pub(crate) fn apply_eq(&self) {
@@ -287,13 +341,51 @@ impl Rustify {
         self.poll_spotify_home(ctx);
         self.poll_home_thumbs(ctx);
         self.poll_spotify_detail(ctx);
-        // Trigger home load on first login.
+        self.poll_spotify_library(ctx);
+        self.poll_library_thumbs(ctx);
+        self.poll_browse_cards(ctx);
+        self.poll_browse_thumbs(ctx);
+        self.poll_recents(ctx);
+        self.poll_recents_thumbs(ctx);
+        self.poll_lyrics(ctx);
+        // Trigger home, library, browse and recents load on first login.
         if !self.home_loaded_once && !self.home_loading {
             if let Some(s) = &self.streaming {
                 if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
                     self.load_spotify_home("");
                     self.home_loaded_once = true;
                 }
+            }
+        }
+        if !self.library_loaded_once && !self.library_loading {
+            if let Some(s) = &self.streaming {
+                if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.load_spotify_library();
+                    self.library_loaded_once = true;
+                }
+            }
+        }
+        if !self.browse_loaded_once && !self.browse_loading {
+            if let Some(s) = &self.streaming {
+                if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.load_browse_cards();
+                    self.browse_loaded_once = true;
+                }
+            }
+        }
+        if !self.recents_loaded_once && !self.recents_loading {
+            if let Some(s) = &self.streaming {
+                if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.load_recents();
+                    self.recents_loaded_once = true;
+                }
+            }
+        }
+        if let Some(s) = &self.streaming {
+            if let Some(msg) = s.take_retry_notice() {
+                self.notice = Some(msg);
+                self.unsaid = true;
+                ctx.request_repaint();
             }
         }
         self.sync_sound();
@@ -489,6 +581,317 @@ impl Rustify {
                 Err(std::sync::mpsc::TryRecvError::Disconnected)
             ) {
                 self.home_thumb_receiver = None;
+            }
+        }
+    }
+
+    pub(crate) fn load_spotify_library(&mut self) {
+        let streaming = match &self.streaming {
+            Some(s) if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) => {
+                s.clone()
+            }
+            _ => return,
+        };
+        self.library_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.library_receiver = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_library());
+        });
+    }
+
+    fn poll_spotify_library(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.library_receiver else { return };
+        match rx.try_recv() {
+            Ok(Ok(data)) => {
+                for id in self.library_thumbs.drain(..).flatten() {
+                    ctx.remove_image(id);
+                }
+                self.library_thumb_receiver = None;
+                self.library_thumbs = vec![None; data.items.len()];
+                let urls: Vec<(usize, String)> = data
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
+                    .collect();
+                if !urls.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        for (i, url) in urls {
+                            if let Ok(bytes) = rt.block_on(async {
+                                let resp = reqwest::get(&url).await?;
+                                resp.bytes().await
+                            }) {
+                                let _ = tx.send((i, bytes.to_vec()));
+                            }
+                        }
+                    });
+                    self.library_thumb_receiver = Some(rx);
+                }
+                self.spotify_library = Some(data);
+                self.library_loading = false;
+                self.library_receiver = None;
+                ctx.request_relayout();
+            }
+            Ok(Err(_)) => {
+                self.library_loading = false;
+                self.library_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.library_loading = false;
+                self.library_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_library_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.library_thumb_receiver else { return };
+        let side = 96_u32;
+        let mut got = false;
+        while let Ok((i, data)) = rx.try_recv() {
+            if i < self.library_thumbs.len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.library_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.library_thumb_receiver = None;
+            }
+        }
+    }
+
+    pub(crate) fn load_browse_cards(&mut self) {
+        let streaming = match &self.streaming {
+            Some(s) if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) => {
+                s.clone()
+            }
+            _ => return,
+        };
+        self.browse_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.browse_receiver = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_browse());
+        });
+    }
+
+    fn poll_browse_cards(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.browse_receiver else { return };
+        match rx.try_recv() {
+            Ok(Ok(cards)) => {
+                for id in self.browse_thumbs.drain(..).flatten() {
+                    ctx.remove_image(id);
+                }
+                self.browse_thumb_receiver = None;
+                self.browse_thumbs = vec![None; cards.len()];
+                let urls: Vec<(usize, String)> = cards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, card)| Some((i, card.art.pick(300)?)))
+                    .collect();
+                if !urls.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        for (i, url) in urls {
+                            if let Ok(bytes) = rt.block_on(async {
+                                let resp = reqwest::get(&url).await?;
+                                resp.bytes().await
+                            }) {
+                                let _ = tx.send((i, bytes.to_vec()));
+                            }
+                        }
+                    });
+                    self.browse_thumb_receiver = Some(rx);
+                }
+                self.browse_cards = Some(cards);
+                self.browse_loading = false;
+                self.browse_receiver = None;
+                ctx.request_relayout();
+            }
+            Ok(Err(_)) => {
+                self.browse_loading = false;
+                self.browse_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.browse_loading = false;
+                self.browse_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_browse_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.browse_thumb_receiver else { return };
+        let side = 160_u32;
+        let mut got = false;
+        while let Ok((i, data)) = rx.try_recv() {
+            if i < self.browse_thumbs.len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.browse_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.browse_thumb_receiver = None;
+            }
+        }
+    }
+
+    pub(crate) fn load_recents(&mut self) {
+        let streaming = match &self.streaming {
+            Some(s) if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) => {
+                s.clone()
+            }
+            _ => return,
+        };
+        self.recents_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.recents_receiver = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_recents());
+        });
+    }
+
+    fn poll_recents(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.recents_receiver else { return };
+        match rx.try_recv() {
+            Ok(Ok(data)) => {
+                for id in self.recents_thumbs.drain(..).flatten() {
+                    ctx.remove_image(id);
+                }
+                self.recents_thumb_receiver = None;
+                self.recents_thumbs = vec![None; data.items.len()];
+                let urls: Vec<(usize, String)> = data
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
+                    .collect();
+                if !urls.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        for (i, url) in urls {
+                            if let Ok(bytes) = rt.block_on(async {
+                                let resp = reqwest::get(&url).await?;
+                                resp.bytes().await
+                            }) {
+                                let _ = tx.send((i, bytes.to_vec()));
+                            }
+                        }
+                    });
+                    self.recents_thumb_receiver = Some(rx);
+                }
+                self.recent_items = Some(data);
+                self.recents_loading = false;
+                self.recents_receiver = None;
+                ctx.request_relayout();
+            }
+            Ok(Err(_)) => {
+                self.recents_loading = false;
+                self.recents_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.recents_loading = false;
+                self.recents_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_recents_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.recents_thumb_receiver else { return };
+        let side = 96_u32;
+        let mut got = false;
+        while let Ok((i, data)) = rx.try_recv() {
+            if i < self.recents_thumbs.len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.recents_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.recents_thumb_receiver = None;
+            }
+        }
+    }
+
+    pub(crate) fn load_lyrics_for(&mut self, track_uri: &str) {
+        if track_uri == self.lyrics_uri && (self.lyrics.is_some() || self.lyrics_loading) {
+            return;
+        }
+        let streaming = match &self.streaming {
+            Some(s) if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) => {
+                s.clone()
+            }
+            _ => return,
+        };
+        self.lyrics = None;
+        self.lyrics_uri = track_uri.to_owned();
+        self.lyrics_loading = true;
+        let uri = track_uri.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lyrics_receiver = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_lyrics(&uri));
+        });
+    }
+
+    fn poll_lyrics(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.lyrics_receiver else { return };
+        match rx.try_recv() {
+            Ok(Ok(l)) => {
+                self.lyrics = Some(l);
+                self.lyrics_loading = false;
+                self.lyrics_receiver = None;
+                ctx.request_relayout();
+            }
+            Ok(Err(_)) => {
+                self.lyrics_loading = false;
+                self.lyrics_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lyrics_loading = false;
+                self.lyrics_receiver = None;
             }
         }
     }

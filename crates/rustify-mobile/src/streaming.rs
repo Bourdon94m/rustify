@@ -1,9 +1,16 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+fn parse_retry_seconds(msg: &str) -> Option<u64> {
+    let i = msg.find("retry in ")? + 9;
+    let rest = &msg[i..];
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    rest[..end].parse().ok()
+}
+
 use rustify_core::{
     ApiClient, AudioCache, AuthSession, Pathfinder, SpClient,
-    await_device_login, catalog, load_stored_session,
+    await_device_login, catalog, load_stored_session, lyrics,
 };
 
 #[derive(Clone)]
@@ -34,6 +41,7 @@ pub struct Streaming {
     state: Arc<Mutex<LoginState>>,
     session: Arc<Mutex<Option<Session>>>,
     cache: Option<AudioCache>,
+    retry_notice: Arc<Mutex<Option<String>>>,
 }
 
 impl Streaming {
@@ -52,14 +60,23 @@ impl Streaming {
         let cache = Some(AudioCache::new(cache_dir, 512 * 1024 * 1024));
         let state = Arc::new(Mutex::new(LoginState::LoggedOut));
         let session = Arc::new(Mutex::new(None));
+        let retry_notice = Arc::new(Mutex::new(None));
         let mut streaming = Self {
             rt,
             state,
             session,
             cache,
+            retry_notice,
         };
         streaming.try_restore();
         streaming
+    }
+
+    pub fn take_retry_notice(&self) -> Option<String> {
+        self.retry_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn login_state(&self) -> LoginState {
@@ -142,6 +159,25 @@ impl Streaming {
         });
     }
 
+    pub fn load_library(&self) -> Result<catalog::LibraryV3, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.pathfinder.clone());
+        let Some(pathfinder) = session else {
+            return Err("not logged in".into());
+        };
+        let username = match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            LoginState::LoggedIn { username } => username.clone(),
+            _ => None,
+        };
+        self.rt
+            .block_on(catalog::load_library_v3(&pathfinder, username.as_deref()))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn load_home(&self, facet: &str) -> Result<catalog::HomeData, String> {
         let session = self
             .session
@@ -192,13 +228,60 @@ impl Streaming {
         Ok(tracks)
     }
 
+    pub fn load_browse(&self) -> Result<Vec<catalog::BrowseCard>, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.pathfinder.clone());
+        let Some(pathfinder) = session else {
+            return Err("not logged in".into());
+        };
+        self.rt
+            .block_on(catalog::load_browse(&pathfinder))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_recents(&self) -> Result<catalog::RecentsPage, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.pathfinder.clone());
+        let Some(pathfinder) = session else {
+            return Err("not logged in".into());
+        };
+        self.rt
+            .block_on(catalog::load_recents(&pathfinder, 0, 30))
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn load_entity_detail(&self, uri: &str) -> Result<crate::SpotifyDetail, String> {
         let session = self
             .session
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let session = session.as_ref().ok_or("not logged in")?;
-        if uri.contains(":playlist:") {
+        let is_liked = uri == catalog::COLLECTION_TRACKS_URI
+            || uri == "spotify:user:@:collection"
+            || uri == "spotify:collection";
+        if is_liked {
+            let username = match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+                LoginState::LoggedIn { username } => username.clone(),
+                _ => None,
+            };
+            let page = self
+                .rt
+                .block_on(catalog::load_liked_songs_for(
+                    &session.sp,
+                    session.sp.api(),
+                    username.as_deref(),
+                ))
+                .map_err(|e| e.to_string())?;
+            Ok(crate::SpotifyDetail::Playlist(page))
+        } else if uri.contains(":playlist:") {
             let page = self
                 .rt
                 .block_on(catalog::load_playlist(&session.sp, session.sp.api(), uri))
@@ -233,9 +316,50 @@ impl Streaming {
         };
         let cache = self.cache.as_ref();
         let uri = uri.to_owned();
+        let notice = self.retry_notice.clone();
         self.rt
-            .block_on(async { sp.fetch_decrypted_ogg_cached(&uri, cache).await })
+            .block_on(async {
+                for attempt in 0..3 {
+                    match sp.fetch_decrypted_ogg_cached(&uri, cache).await {
+                        Ok(audio) => {
+                            *notice.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            return Ok(audio);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let is_rate_limit =
+                                msg.contains("429") || msg.contains("rate");
+                            if !is_rate_limit || attempt == 2 {
+                                *notice.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                return Err(e);
+                            }
+                            let wait = parse_retry_seconds(&msg).unwrap_or(5 + attempt * 10);
+                            eprintln!("rustify: 429 on {uri}, waiting {wait}s");
+                            *notice.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("Loading\u{2026} retrying in {wait}s"));
+                            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        }
+                    }
+                }
+                unreachable!()
+            })
             .map(|(_format, data)| data)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_lyrics(&self, track_uri: &str) -> Result<lyrics::Lyrics, String> {
+        let api = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.sp.api().clone());
+        let Some(api) = api else {
+            return Err("not logged in".into());
+        };
+        let uri = track_uri.to_owned();
+        self.rt
+            .block_on(async { lyrics::load_lyrics(&api, &uri).await })
             .map_err(|e| e.to_string())
     }
 }

@@ -2,6 +2,8 @@
 
 use rust_glass::prelude::*;
 
+use rustify_core::catalog::EntityKind;
+
 use super::{nothing, section, title};
 use crate::Rustify;
 use crate::kit::*;
@@ -70,21 +72,15 @@ impl Rustify {
             .as_ref()
             .is_some_and(|s| matches!(s.login_state(), LoginState::LoggedIn { .. }));
         if self.query.trim().is_empty() {
-            if library.real {
+            if logged_in {
+                self.search_landing(ui);
+            } else if library.real {
                 ui.space(24.0);
                 nothing(
                     ui,
                     Icon::Search,
-                    if logged_in {
-                        "Search music"
-                    } else {
-                        "Search your music"
-                    },
-                    if logged_in {
-                        "Local and Spotify."
-                    } else {
-                        "By title, artist or album."
-                    },
+                    "Search your music",
+                    "By title, artist or album.",
                 );
             } else {
                 section(ui, "Browse all");
@@ -203,6 +199,162 @@ impl Rustify {
                 let results: Vec<_> = self.online_results.drain(..).collect();
                 self.play_online(ui.ctx, &results, i);
                 self.online_results = results;
+                ui.ctx.request_relayout();
+            }
+        }
+    }
+
+    fn search_landing(&mut self, ui: &mut Ui) {
+        let has_recents = self
+            .recent_items
+            .as_ref()
+            .is_some_and(|r| !r.items.is_empty());
+        if has_recents {
+            section(ui, "Recent");
+            self.recent_rows(ui);
+        }
+        let has_browse = self
+            .browse_cards
+            .as_ref()
+            .is_some_and(|c| !c.is_empty());
+        if has_browse {
+            section(ui, "Browse all");
+            self.browse_tiles(ui);
+        }
+        if !has_recents && !has_browse {
+            ui.space(24.0);
+            nothing(ui, Icon::Search, "Search music", "Local and Spotify.");
+        }
+    }
+
+    fn recent_rows(&mut self, ui: &mut Ui) {
+        let recents = match &self.recent_items {
+            Some(r) => r.items.clone(),
+            None => return,
+        };
+        let limit = recents.len().min(10);
+        for idx in 0..limit {
+            let item = &recents[idx];
+            let a = row(ui, 76.0);
+            if !a.intersects(&ui.clip) {
+                continue;
+            }
+            let (tapped, down) = tap(ui, ("recent", idx), a, &item.title);
+            if down > 0.01 {
+                ui.painter()
+                    .fill(a.shrink2(vec2(8.0, 2.0)), 16.0, Color::white(0.09 * down));
+            }
+            let art_rect = sub(a, PAD, 8.0, 60.0, 60.0);
+            let round = if item.kind == EntityKind::Artist {
+                30.0
+            } else {
+                10.0
+            };
+            if let Some(Some(img_id)) = self.recents_thumbs.get(idx) {
+                ui.painter().image(
+                    art_rect,
+                    round,
+                    *img_id,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                );
+            } else {
+                let icon = match item.kind {
+                    EntityKind::Artist => Icon::User,
+                    _ => Icon::Music,
+                };
+                ui.painter().fill(art_rect, round, Color::white(0.08));
+                ui.painter().icon(art_rect.center(), 24.0, icon, MUTED);
+            }
+            let x = PAD + 74.0;
+            let w = a.width() - x - 36.0;
+            text(
+                ui,
+                sub(a, x, 15.0, w, 23.0),
+                &item.title,
+                16.5,
+                Weight::Semibold,
+                WHITE,
+            );
+            let kind_label = match item.kind {
+                EntityKind::Album => "Album",
+                EntityKind::Playlist => "Playlist",
+                EntityKind::Artist => "Artist",
+                EntityKind::Track => "Song",
+                EntityKind::Other => "Item",
+            };
+            let subtitle = if item.subtitle.is_empty() {
+                kind_label.to_string()
+            } else {
+                format!("{kind_label} \u{b7} {}", item.subtitle)
+            };
+            text(
+                ui,
+                sub(a, x, 40.0, w, 20.0),
+                &subtitle,
+                13.5,
+                Weight::Regular,
+                MUTED,
+            );
+            if tapped {
+                let uri = item.uri.clone();
+                match item.kind {
+                    EntityKind::Track => {
+                        self.query = item.title.clone();
+                        ui.ctx.request_relayout();
+                    }
+                    _ => {
+                        self.open_spotify_detail(&uri);
+                    }
+                }
+            }
+        }
+    }
+
+    fn browse_tiles(&mut self, ui: &mut Ui) {
+        let cards = match &self.browse_cards {
+            Some(c) => c.clone(),
+            None => return,
+        };
+        const H: f32 = 96.0;
+        const GAP: f32 = 10.0;
+        let lines = cards.len().div_ceil(2) as f32;
+        let a = padded_row(ui, lines * (H + GAP) - GAP);
+        let w = (a.width() - GAP) * 0.5;
+        for (i, card) in cards.iter().enumerate() {
+            let b = sub(
+                a,
+                (i % 2) as f32 * (w + GAP),
+                (i / 2) as f32 * (H + GAP),
+                w,
+                H,
+            );
+            let (tapped, down) = tap(ui, ("browse", i), b, &card.title);
+            let color = Color::hex(card.color);
+            let b = b.shrink(2.0 * down);
+            ui.painter()
+                .gradient(b, 18.0, color, color.lerp(INK, 0.6), vec2(0.6, 1.0));
+            if let Some(Some(img_id)) = self.browse_thumbs.get(i) {
+                let art = Rect::from_min_size(b.max - vec2(62.0, 62.0), vec2(52.0, 52.0));
+                ui.painter().shadow(art, 8.0, 10.0, Color::black(0.35));
+                ui.painter().image(
+                    art,
+                    8.0,
+                    *img_id,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                );
+            }
+            text(
+                ui,
+                sub(b, 14.0, 10.0, b.width() - 24.0, 24.0),
+                &card.title,
+                17.0,
+                Weight::Bold,
+                WHITE,
+            );
+            if tapped {
+                self.query = card.title.clone();
                 ui.ctx.request_relayout();
             }
         }
