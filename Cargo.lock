@@ -3234,6 +3234,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustify-mobile"
+version = "0.1.8"
+dependencies = [
+ "png",
+ "rust-glass",
+]
+
+[[package]]
 name = "rustify-player"
 version = "0.1.8"
 dependencies = [

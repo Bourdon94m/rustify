@@ -1,0 +1,22 @@
+[package]
+name = "rustify-mobile"
+version.workspace = true
+# As rust-glass, unlike the rest of the workspace.
+edition = "2024"
+license.workspace = true
+publish = false
+
+# Must not depend on rustify-core or rustify-player, see docs/ANDROID.md.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Its own name, so that the preview and the library do not write the same .pdb on Windows.
+[[bin]]
+name = "rustify-mobile-preview"
+path = "src/main.rs"
+
+[dependencies]
+rust-glass = { path = "../../vendor/rust-glass" }
+
+[dev-dependencies]
+png = "0.18"
