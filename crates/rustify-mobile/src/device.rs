@@ -13,6 +13,7 @@ pub trait Access: Send {
     /// [`Access::granted`] once the app is in front again.
     fn request(&self);
     fn open_settings(&self);
+    fn open_url(&self, _url: &str) {}
 }
 
 /// What stands in the way of the music.
@@ -109,6 +110,12 @@ impl Device {
     pub fn open_settings(&self) {
         if let Some(a) = &self.access {
             a.open_settings();
+        }
+    }
+
+    pub fn open_url(&self, url: &str) {
+        if let Some(a) = &self.access {
+            a.open_url(url);
         }
     }
 

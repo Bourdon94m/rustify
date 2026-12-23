@@ -383,27 +383,43 @@ impl Rustify {
                     ui.ctx.request_relayout();
                 }
             }
-            LoginState::Pending { user_code, uri: _ } => {
+            LoginState::Pending { user_code, uri } => {
+                let pair_uri = uri.clone();
+                if !std::mem::replace(&mut self.login_opened, true) {
+                    if let Some(device) = &self.device {
+                        device.open_url(&pair_uri);
+                    }
+                }
                 ui.space(12.0);
-                let a = padded_row(ui, 88.0);
+                let a = padded_row(ui, 110.0);
                 plate(ui, a, 16.0, 0.0);
                 let inner = a.shrink2(vec2(16.0, 0.0));
                 text(
                     ui,
                     sub(inner, 0.0, 10.0, inner.width(), 22.0),
-                    "Enter this code on spotify.com/pair",
+                    "Enter this code in the browser",
                     14.0,
                     Weight::Regular,
                     MUTED,
                 );
                 centered(
                     ui,
-                    sub(inner, 0.0, 38.0, inner.width(), 36.0),
+                    sub(inner, 0.0, 34.0, inner.width(), 36.0),
                     &user_code,
                     28.0,
                     Weight::Bold,
                     ACCENT,
                 );
+                let btn = sub(inner, (inner.width() - 160.0) * 0.5, 74.0, 160.0, 32.0);
+                let (tapped, down) = tap(ui, "open-pair", btn, "Open browser");
+                let b = btn.shrink(2.0 * down);
+                ui.painter().fill(b, Corner::Capsule, Color::white(0.13));
+                centered(ui, b, "Open browser", 13.0, Weight::Semibold, ACCENT);
+                if tapped {
+                    if let Some(device) = &self.device {
+                        device.open_url(&pair_uri);
+                    }
+                }
                 ui.ctx
                     .request_repaint_after(std::time::Duration::from_secs(2));
             }
