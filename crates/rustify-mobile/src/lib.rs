@@ -29,11 +29,18 @@ use std::time::Duration;
 
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+use rustify_core::catalog;
 
 pub use device::{Access, Gate};
 use library::Library;
 use state::{Nav, Playback};
 use streaming::{OnlineTrack, Streaming};
+
+pub(crate) enum SpotifyDetail {
+    Album(catalog::AlbumPage),
+    Playlist(catalog::PlaylistPage),
+    Artist(catalog::ArtistPage),
+}
 
 /// The parts of the screen the system keeps for itself, in points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +105,34 @@ pub struct Rustify {
     search_thumbs: Vec<Option<ImageId>>,
     /// Receives downloaded cover bytes: (index, bytes).
     thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    /// Spotify home data, loaded in background.
+    spotify_home: Option<catalog::HomeData>,
+    /// Background receiver for home data.
+    home_receiver: Option<Receiver<Result<catalog::HomeData, String>>>,
+    /// Whether a home load is in progress.
+    home_loading: bool,
+    /// Whether we already triggered the first home load after login.
+    home_loaded_once: bool,
+    /// GPU thumbnails for Spotify home cards: [section][card].
+    home_thumbs: Vec<Vec<Option<ImageId>>>,
+    /// Receives downloaded home cover bytes: (section_idx, card_idx, bytes).
+    home_thumb_receiver: Option<Receiver<(usize, usize, Vec<u8>)>>,
+    /// A Spotify entity detail page (album, playlist or artist).
+    pub(crate) spotify_detail: Option<SpotifyDetail>,
+    spotify_detail_receiver: Option<Receiver<Result<SpotifyDetail, String>>>,
+    spotify_detail_cover: Option<ImageId>,
+    pub(crate) spotify_detail_cover_bytes: Option<Vec<u8>>,
+    /// JPEG cover bytes for each online track, keyed by library track index.
+    online_cover_bytes: std::collections::HashMap<usize, Vec<u8>>,
+    spotify_detail_cover_receiver: Option<Receiver<Vec<u8>>>,
+    /// GPU thumbnails for artist detail shelves: [shelf][card].
+    artist_shelf_thumbs: Vec<Vec<Option<ImageId>>>,
+    artist_shelf_thumb_receiver: Option<Receiver<(usize, usize, Vec<u8>)>>,
+    /// GPU thumbnails for detail track rows (one per track).
+    pub(crate) detail_track_thumbs: Vec<Option<ImageId>>,
+    /// Raw cover bytes for detail tracks, used when starting playback.
+    pub(crate) detail_track_bytes: Vec<Option<Vec<u8>>>,
+    detail_track_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
 }
 
 impl Default for Rustify {
@@ -134,6 +169,23 @@ impl Rustify {
             online_changed: None,
             search_thumbs: Vec::new(),
             thumb_receiver: None,
+            spotify_home: None,
+            home_receiver: None,
+            home_loading: false,
+            home_loaded_once: false,
+            home_thumbs: Vec::new(),
+            home_thumb_receiver: None,
+            spotify_detail: None,
+            spotify_detail_receiver: None,
+            spotify_detail_cover: None,
+            spotify_detail_cover_bytes: None,
+            online_cover_bytes: std::collections::HashMap::new(),
+            spotify_detail_cover_receiver: None,
+            artist_shelf_thumbs: Vec::new(),
+            artist_shelf_thumb_receiver: None,
+            detail_track_thumbs: Vec::new(),
+            detail_track_bytes: Vec::new(),
+            detail_track_thumb_receiver: None,
         }
     }
 
@@ -214,6 +266,18 @@ impl Rustify {
             self.playback.tick((ctx.time - before) as f32);
         }
         self.poll_online_search(ctx);
+        self.poll_spotify_home(ctx);
+        self.poll_home_thumbs(ctx);
+        self.poll_spotify_detail(ctx);
+        // Trigger home load on first login.
+        if !self.home_loaded_once && !self.home_loading {
+            if let Some(s) = &self.streaming {
+                if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.load_spotify_home("");
+                    self.home_loaded_once = true;
+                }
+            }
+        }
         self.sync_sound();
     }
 
@@ -274,7 +338,7 @@ impl Rustify {
 
     fn poll_thumbs(&mut self, ctx: &mut Context) {
         let Some(rx) = &self.thumb_receiver else { return };
-        let side = 48_u32;
+        let side = 96_u32;
         let mut got = false;
         while let Ok((i, data)) = rx.try_recv() {
             if i < self.search_thumbs.len() {
@@ -296,6 +360,330 @@ impl Rustify {
         if !got {
             if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                 self.thumb_receiver = None;
+            }
+        }
+    }
+
+    /// Starts loading Spotify home data on a background thread.
+    pub(crate) fn load_spotify_home(&mut self, facet: &str) {
+        let streaming = match &self.streaming {
+            Some(s) if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) => {
+                s.clone()
+            }
+            _ => return,
+        };
+        self.home_loading = true;
+        let facet = facet.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.home_receiver = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_home(&facet));
+        });
+    }
+
+    /// Polls the home data receiver and starts downloading covers when data arrives.
+    pub(crate) fn poll_spotify_home(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.home_receiver else { return };
+        match rx.try_recv() {
+            Ok(Ok(data)) => {
+                // Clean up old thumbnails.
+                for row in self.home_thumbs.drain(..) {
+                    for id in row.into_iter().flatten() {
+                        ctx.remove_image(id);
+                    }
+                }
+                self.home_thumb_receiver = None;
+                // Initialize thumbnail slots.
+                self.home_thumbs = data
+                    .sections
+                    .iter()
+                    .map(|s| vec![None; s.cards.len()])
+                    .collect();
+                // Collect all cover URLs to download.
+                let urls: Vec<(usize, usize, String)> = data
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(si, section)| {
+                        section.cards.iter().enumerate().filter_map(move |(ci, card)| {
+                            Some((si, ci, card.art.pick(640)?))
+                        })
+                    })
+                    .collect();
+                if !urls.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        for (si, ci, url) in urls {
+                            if let Ok(bytes) = rt.block_on(async {
+                                let resp = reqwest::get(&url).await?;
+                                resp.bytes().await
+                            }) {
+                                let _ = tx.send((si, ci, bytes.to_vec()));
+                            }
+                        }
+                    });
+                    self.home_thumb_receiver = Some(rx);
+                }
+                self.spotify_home = Some(data);
+                self.home_loading = false;
+                self.home_receiver = None;
+                ctx.request_relayout();
+            }
+            Ok(Err(_)) => {
+                self.home_loading = false;
+                self.home_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.home_loading = false;
+                self.home_receiver = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Polls downloaded home cover images and uploads them to the GPU.
+    fn poll_home_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.home_thumb_receiver else { return };
+        let side = 320_u32;
+        let mut got = false;
+        while let Ok((si, ci, data)) = rx.try_recv() {
+            if si < self.home_thumbs.len() && ci < self.home_thumbs[si].len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.home_thumbs[si][ci] =
+                        Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ) {
+                self.home_thumb_receiver = None;
+            }
+        }
+    }
+
+    pub(crate) fn open_spotify_detail(&mut self, uri: &str) {
+        if self.spotify_detail_receiver.is_some() {
+            return;
+        }
+        let streaming = match &self.streaming {
+            Some(s) => s.clone(),
+            None => return,
+        };
+        let uri = uri.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(streaming.load_entity_detail(&uri));
+        });
+        self.spotify_detail_receiver = Some(rx);
+    }
+
+    fn poll_spotify_detail(&mut self, ctx: &mut Context) {
+        if let Some(rx) = &self.spotify_detail_receiver {
+            match rx.try_recv() {
+                Ok(Ok(detail)) => {
+                    if let Some(id) = self.spotify_detail_cover.take() {
+                        ctx.remove_image(id);
+                    }
+                    self.spotify_detail_cover_receiver = None;
+                    let art_url = match &detail {
+                        SpotifyDetail::Album(p) => p.art.pick(640),
+                        SpotifyDetail::Playlist(p) => p.art.pick(640),
+                        SpotifyDetail::Artist(p) => {
+                            p.header_art.pick(640).or_else(|| p.art.pick(640))
+                        }
+                    };
+                    if let Some(url) = art_url {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap();
+                            if let Ok(bytes) = rt.block_on(async {
+                                let resp = reqwest::get(&url).await?;
+                                resp.bytes().await
+                            }) {
+                                let _ = tx.send(bytes.to_vec());
+                            }
+                        });
+                        self.spotify_detail_cover_receiver = Some(rx);
+                    }
+                    // Start downloading artist shelf thumbnails.
+                    if let SpotifyDetail::Artist(ref artist) = detail {
+                        for row in self.artist_shelf_thumbs.drain(..) {
+                            for id in row.into_iter().flatten() {
+                                ctx.remove_image(id);
+                            }
+                        }
+                        let shelves: Vec<&[catalog::Card]> = vec![&artist.albums, &artist.singles];
+                        self.artist_shelf_thumbs = shelves.iter().map(|s| vec![None; s.len()]).collect();
+                        let urls: Vec<(usize, usize, String)> = shelves
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(si, cards)| {
+                                cards.iter().enumerate().filter_map(move |(ci, card)| {
+                                    Some((si, ci, card.art.pick(320)?))
+                                })
+                            })
+                            .collect();
+                        if !urls.is_empty() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .unwrap();
+                                for (si, ci, url) in urls {
+                                    if let Ok(bytes) = rt.block_on(async {
+                                        let resp = reqwest::get(&url).await?;
+                                        resp.bytes().await
+                                    }) {
+                                        let _ = tx.send((si, ci, bytes.to_vec()));
+                                    }
+                                }
+                            });
+                            self.artist_shelf_thumb_receiver = Some(rx);
+                        }
+                    }
+                    // Start downloading track thumbnails for album/playlist.
+                    let track_list: Option<&[catalog::Track]> = match &detail {
+                        SpotifyDetail::Album(p) => Some(&p.tracks),
+                        SpotifyDetail::Playlist(p) => Some(&p.tracks),
+                        SpotifyDetail::Artist(_) => None,
+                    };
+                    if let Some(tracks) = track_list {
+                        for id in self.detail_track_thumbs.drain(..).flatten() {
+                            ctx.remove_image(id);
+                        }
+                        self.detail_track_thumbs = vec![None; tracks.len()];
+                        self.detail_track_bytes = vec![None; tracks.len()];
+                        let urls: Vec<(usize, String)> = tracks
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| Some((i, t.art.pick(300)?)))
+                            .collect();
+                        if !urls.is_empty() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .unwrap();
+                                for (i, url) in urls {
+                                    if let Ok(bytes) = rt.block_on(async {
+                                        let resp = reqwest::get(&url).await?;
+                                        resp.bytes().await
+                                    }) {
+                                        let _ = tx.send((i, bytes.to_vec()));
+                                    }
+                                }
+                            });
+                            self.detail_track_thumb_receiver = Some(rx);
+                        }
+                    }
+                    self.spotify_detail = Some(detail);
+                    self.spotify_detail_receiver = None;
+                    ctx.request_relayout();
+                }
+                Ok(Err(_)) => {
+                    self.spotify_detail_receiver = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.spotify_detail_receiver = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Poll the cover image.
+        if let Some(rx) = &self.spotify_detail_cover_receiver {
+            match rx.try_recv() {
+                Ok(data) => {
+                    let side = 640_u32;
+                    if let Ok(img) = image::load_from_memory(&data) {
+                        let square = img
+                            .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                            .into_rgba8();
+                        self.spotify_detail_cover = Some(ctx.add_image(side, side, square.into_raw()));
+                        self.spotify_detail_cover_bytes = Some(data);
+                        ctx.request_relayout();
+                    }
+                    self.spotify_detail_cover_receiver = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.spotify_detail_cover_receiver = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.poll_artist_shelf_thumbs(ctx);
+        self.poll_detail_track_thumbs(ctx);
+    }
+
+    fn poll_artist_shelf_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.artist_shelf_thumb_receiver else { return };
+        let side = 320_u32;
+        let mut got = false;
+        while let Ok((si, ci, data)) = rx.try_recv() {
+            if si < self.artist_shelf_thumbs.len() && ci < self.artist_shelf_thumbs[si].len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.artist_shelf_thumbs[si][ci] =
+                        Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.artist_shelf_thumb_receiver = None;
+            }
+        }
+    }
+
+    fn poll_detail_track_thumbs(&mut self, ctx: &mut Context) {
+        let Some(rx) = &self.detail_track_thumb_receiver else { return };
+        let side = 96_u32;
+        let mut got = false;
+        while let Ok((i, data)) = rx.try_recv() {
+            if i < self.detail_track_thumbs.len() {
+                if let Ok(img) = image::load_from_memory(&data) {
+                    let square = img
+                        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                        .into_rgba8();
+                    self.detail_track_thumbs[i] =
+                        Some(ctx.add_image(side, side, square.into_raw()));
+                    got = true;
+                }
+                if i < self.detail_track_bytes.len() {
+                    self.detail_track_bytes[i] = Some(data);
+                }
+            }
+        }
+        if got {
+            ctx.request_relayout();
+        }
+        if !got {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.detail_track_thumb_receiver = None;
             }
         }
     }
@@ -342,7 +730,7 @@ impl Rustify {
         use library::{Collection, Kind, Track};
 
         let old = &self.playback.library;
-        let base = old.tracks.len();
+        let base_track = old.tracks.len();
         let col_index = old.collections.len();
 
         let mut new_tracks: Vec<Track> = old
@@ -375,7 +763,7 @@ impl Rustify {
             name: "Search results".into(),
             by: format!("{} songs from Spotify", tracks.len()),
             kind: Kind::Playlist,
-            tracks: (base..base + tracks.len()).collect(),
+            tracks: (base_track..base_track + tracks.len()).collect(),
         };
 
         let mut new_collections: Vec<Collection> = old
@@ -398,12 +786,15 @@ impl Rustify {
         let base = self.art.picture_count();
         let mut pictures = Vec::new();
         let mut track_arts = Vec::new();
-        for t in tracks {
+        for (i, t) in tracks.iter().enumerate() {
             if let Some(pic) = t.cover.as_deref().and_then(art::from_jpeg) {
                 track_arts.push(base + pictures.len());
                 pictures.push(pic);
             } else {
                 track_arts.push(0);
+            }
+            if let Some(bytes) = &t.cover {
+                self.online_cover_bytes.insert(base_track + i, bytes.clone());
             }
         }
 
@@ -418,6 +809,27 @@ impl Rustify {
     /// At the first page there is nowhere left to go: a phone leaves the app
     /// running behind, and the preview does nothing.
     fn back(&mut self, ctx: &mut Context) {
+        if self.spotify_detail.is_some() {
+            self.spotify_detail = None;
+            if let Some(id) = self.spotify_detail_cover.take() {
+                ctx.remove_image(id);
+            }
+            self.spotify_detail_cover_bytes = None;
+            self.spotify_detail_cover_receiver = None;
+            for row in self.artist_shelf_thumbs.drain(..) {
+                for id in row.into_iter().flatten() {
+                    ctx.remove_image(id);
+                }
+            }
+            self.artist_shelf_thumb_receiver = None;
+            for id in self.detail_track_thumbs.drain(..).flatten() {
+                ctx.remove_image(id);
+            }
+            self.detail_track_bytes.clear();
+            self.detail_track_thumb_receiver = None;
+            ctx.request_relayout();
+            return;
+        }
         if self.nav.back() {
             ctx.request_relayout();
         } else {

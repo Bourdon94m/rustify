@@ -194,9 +194,15 @@ fn show(status: &Status, changed: Option<Option<PathBuf>>) {
     let Some(class) = SERVICE.get() else {
         return;
     };
-    let cover = changed
-        .flatten()
-        .map(|path| art::artwork(&path, status.cover));
+    let cover = changed.flatten().map(|path| {
+        if let Some(jpeg) = &status.online_cover {
+            art::from_jpeg(jpeg)
+                .map(|p| p.cover().to_vec())
+                .unwrap_or_else(|| art::artwork(&path, status.cover))
+        } else {
+            art::artwork(&path, status.cover)
+        }
+    });
     let done = JavaVM::singleton().and_then(|vm| {
         vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let title = match status.track {

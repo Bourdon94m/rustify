@@ -62,7 +62,7 @@ impl Command {
 }
 
 /// What is shown outside the app.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Status {
     /// The file that is loaded. `None` when nothing is, and then the rest means nothing.
     pub track: Option<PathBuf>,
@@ -71,12 +71,30 @@ pub struct Status {
     pub album: String,
     /// The collection of the album, for its drawn cover.
     pub cover: usize,
+    /// Pre-rendered RGBA cover for online tracks (COVER×COVER pixels).
+    pub online_cover: Option<Vec<u8>>,
     pub duration_ms: u64,
     pub position_ms: u64,
     pub playing: bool,
     /// Paused by another app for a while: playback comes back by itself.
     pub interrupted: bool,
 }
+
+impl PartialEq for Status {
+    fn eq(&self, other: &Self) -> bool {
+        self.track == other.track
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.cover == other.cover
+            && self.duration_ms == other.duration_ms
+            && self.position_ms == other.position_ms
+            && self.playing == other.playing
+            && self.interrupted == other.interrupted
+    }
+}
+
+impl Eq for Status {}
 
 impl Status {
     /// Whether `new`, seen `elapsed` after this one, has something to tell. A position that
@@ -203,12 +221,23 @@ impl Rustify {
         if !has_source {
             return Status::default();
         }
+        let is_online = track.path.is_none() && track.uri.is_some();
+        let track_id = track.path.clone().or_else(|| {
+            track.uri.as_ref().map(|u| PathBuf::from(u.as_str()))
+        });
+        let track_index = playback.current().unwrap_or(0);
+        let online_cover = if is_online {
+            self.online_cover_bytes.get(&track_index).cloned()
+        } else {
+            None
+        };
         Status {
-            track: track.path.clone(),
+            track: track_id,
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: library.name(track.album).to_owned(),
             cover: track.album,
+            online_cover,
             duration_ms: (track.seconds * 1000.0) as u64,
             position_ms: (playback.position * 1000.0) as u64,
             playing: playback.playing,

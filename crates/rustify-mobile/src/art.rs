@@ -297,7 +297,6 @@ fn worn(library: &Library, embedded: fn(&Path) -> Option<Vec<Rgb>>) -> Pictures 
     Pictures { list, tracks }
 }
 
-#[cfg(test)]
 impl Picture {
     pub fn cover(&self) -> &[u8] {
         &self.cover
@@ -362,14 +361,9 @@ impl Art {
 
     /// Paints picture `n`, that of collection `n` or of [`Art::of`] a track, into `a`.
     pub fn paint(&self, ui: &mut Ui, a: Rect, n: usize, radius: f32) {
+        let Some(&id) = self.covers.get(n) else { return };
         let mut p = ui.painter();
-        p.image(
-            a,
-            radius,
-            self.covers[n],
-            rect(0.0, 0.0, 1.0, 1.0),
-            Color::WHITE,
-        );
+        p.image(a, radius, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
         if n == self.liked {
             p.icon(a.center(), a.width() * 0.46, Icon::Heart, Color::WHITE);
         }
@@ -398,8 +392,9 @@ impl Art {
 
     /// The wallpaper of `n`, stretched over `area`.
     pub fn paint_wall(&self, p: &mut rust_glass::Painter, area: Rect, n: usize, alpha: f32) {
+        let Some(&id) = self.walls.get(n) else { return };
         let uv = rect(0.06, 0.02, 0.88, 0.96);
-        p.image(area, 0.0, self.walls[n], uv, Color::WHITE.fade(alpha));
+        p.image(area, 0.0, id, uv, Color::WHITE.fade(alpha));
         // Darker towards the bottom, as on desktop.
         let night = Color::hex(0x090911);
         p.gradient(

@@ -102,7 +102,8 @@ impl Rustify {
             max: vec2(screen.max.x - self.insets.right, screen.max.y),
         };
         let (top, bottom) = (self.insets.top, self.clearance());
-        region(ctx, ("page", tab as u8, page), area, |ui| {
+        let sp_detail = self.spotify_detail.is_some();
+        region(ctx, ("page", tab as u8, page, sp_detail), area, |ui| {
             // How far a detail page has scrolled its cover and name out of sight, from 0 to 1.
             // On its side the name starts near the top, beside the cover.
             let from = if self.wide { 20.0 } else { 230.0 };
@@ -113,6 +114,7 @@ impl Rustify {
                 .show(ui, |ui| {
                     ui.spacing = 0.0;
                     match (page, tab) {
+                        _ if self.spotify_detail.is_some() => self.spotify_detail_screen(ui),
                         (Some(n), _) => self.detail(ui, n),
                         (None, Tab::Home) => self.home(ui),
                         (None, Tab::Search) => self.search(ui),
@@ -136,7 +138,20 @@ impl Rustify {
             ui.painter()
                 .gradient(over, 0.0, night.fade(0.85), night.fade(0.0), down);
             // Then a bar with the name comes in behind the back button, so that rows pass under it.
-            if let Some(n) = page.filter(|_| gone > 0.0) {
+            let detail_name: Option<String> = if self.spotify_detail.is_some() && gone > 0.0 {
+                match &self.spotify_detail {
+                    Some(crate::SpotifyDetail::Album(p)) => Some(p.title.clone()),
+                    Some(crate::SpotifyDetail::Playlist(p)) => Some(p.title.clone()),
+                    Some(crate::SpotifyDetail::Artist(p)) => Some(p.name.clone()),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let bar_name: Option<&str> = detail_name.as_deref().or_else(|| {
+                page.filter(|_| gone > 0.0).map(|n| library.name(n))
+            });
+            if let Some(name) = bar_name {
                 let bar = Rect {
                     min: screen.min,
                     max: vec2(screen.max.x, screen.min.y + top + 56.0),
@@ -157,14 +172,16 @@ impl Rustify {
                 centered(
                     ui,
                     at,
-                    library.name(n),
+                    name,
                     17.0,
                     Weight::Semibold,
                     WHITE.fade(gone),
                 );
             }
         });
-        if let Some(n) = page {
+        if self.spotify_detail.is_some() {
+            self.spotify_detail_back_button(ctx);
+        } else if let Some(n) = page {
             self.back_button(ctx, n);
         }
     }

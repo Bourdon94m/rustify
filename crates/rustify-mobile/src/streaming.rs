@@ -136,6 +136,21 @@ impl Streaming {
         });
     }
 
+    pub fn load_home(&self, facet: &str) -> Result<catalog::HomeData, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.pathfinder.clone());
+        let Some(pathfinder) = session else {
+            return Err("not logged in".into());
+        };
+        self.rt
+            .block_on(catalog::load_home(&pathfinder, facet))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<OnlineTrack>, String> {
         let session = self
             .session
@@ -169,6 +184,35 @@ impl Streaming {
             })
             .collect();
         Ok(tracks)
+    }
+
+    pub(crate) fn load_entity_detail(&self, uri: &str) -> Result<crate::SpotifyDetail, String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = session.as_ref().ok_or("not logged in")?;
+        if uri.contains(":playlist:") {
+            let page = self
+                .rt
+                .block_on(catalog::load_playlist(&session.sp, session.sp.api(), uri))
+                .map_err(|e| e.to_string())?;
+            Ok(crate::SpotifyDetail::Playlist(page))
+        } else if uri.contains(":album:") {
+            let page = self
+                .rt
+                .block_on(catalog::load_album(&session.pathfinder, uri))
+                .map_err(|e| e.to_string())?;
+            Ok(crate::SpotifyDetail::Album(page))
+        } else if uri.contains(":artist:") {
+            let page = self
+                .rt
+                .block_on(catalog::load_artist(&session.pathfinder, uri))
+                .map_err(|e| e.to_string())?;
+            Ok(crate::SpotifyDetail::Artist(page))
+        } else {
+            Err("unsupported entity type".into())
+        }
     }
 
     pub fn fetch(&self, uri: &str) -> Result<Arc<Vec<u8>>, String> {

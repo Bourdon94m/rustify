@@ -1,6 +1,7 @@
 //! Greeting, facets, shortcuts and shelves.
 
 use rust_glass::prelude::*;
+use rustify_core::catalog;
 
 use super::{section, title};
 use crate::Rustify;
@@ -12,6 +13,77 @@ const FACETS: [&str; 3] = ["All", "Playlists", "Albums"];
 
 impl Rustify {
     pub(super) fn home(&mut self, ui: &mut Ui) {
+        if self.spotify_home.is_some() {
+            self.spotify_home_screen(ui);
+        } else {
+            self.local_home(ui);
+        }
+    }
+
+    /// The Spotify-powered home screen: greeting, chips, shortcuts grid and shelves.
+    fn spotify_home_screen(&mut self, ui: &mut Ui) {
+        let data = self.spotify_home.as_ref().unwrap().clone();
+        let greeting = if data.greeting.is_empty() {
+            "Good evening".to_owned()
+        } else {
+            data.greeting.clone()
+        };
+        title(ui, &greeting);
+        self.login_banner(ui);
+        ui.space(4.0);
+
+        // Spotify chips for filtering.
+        if !data.chips.is_empty() {
+            let labels: Vec<&str> = std::iter::once("All")
+                .chain(data.chips.iter().map(|c| c.label.as_str()))
+                .collect();
+            if let Some(n) = chips(ui, &labels, self.facet) {
+                self.facet = n;
+                let facet_id = if n == 0 {
+                    ""
+                } else {
+                    &data.chips[n - 1].id
+                };
+                self.load_spotify_home(facet_id);
+                ui.ctx.request_relayout();
+            }
+        }
+
+        if self.home_loading {
+            ui.space(24.0);
+            let a = padded_row(ui, 24.0);
+            text(ui, a, "Loading\u{2026}", 14.0, Weight::Regular, MUTED);
+            ui.ctx
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+
+        // First section as 2-column shortcuts grid.
+        if let Some(first) = data.sections.first() {
+            if !first.cards.is_empty() {
+                ui.space(12.0);
+                self.spotify_shortcuts(ui, 0, first);
+            }
+        }
+
+        // Remaining sections as horizontal shelves.
+        for si in 1..data.sections.len() {
+            let sec = &data.sections[si];
+            if !sec.cards.is_empty() {
+                section(ui, &sec.title);
+                self.spotify_shelf(ui, si, sec);
+            }
+        }
+
+        // Request repaint while covers are loading.
+        if self.home_thumb_receiver.is_some() {
+            ui.ctx
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// The local library home, used when not logged in to Spotify.
+    fn local_home(&mut self, ui: &mut Ui) {
         title(ui, "Good evening");
         self.login_banner(ui);
         ui.space(4.0);
@@ -59,7 +131,158 @@ impl Rustify {
         }
     }
 
-    /// Two columns of small plates.
+    /// Two columns of small plates from Spotify home data.
+    fn spotify_shortcuts(&mut self, ui: &mut Ui, si: usize, sec: &catalog::HomeSection) {
+        const H: f32 = 58.0;
+        const GAP: f32 = 8.0;
+        let count = sec.cards.len().min(6);
+        let lines = count.div_ceil(2) as f32;
+        let a = padded_row(ui, lines * (H + GAP) - GAP);
+        let w = (a.width() - GAP) * 0.5;
+        for ci in 0..count {
+            let card = &sec.cards[ci];
+            let b = sub(
+                a,
+                (ci % 2) as f32 * (w + GAP),
+                (ci / 2) as f32 * (H + GAP),
+                w,
+                H,
+            );
+            let (tapped, down) = tap(ui, ("sp-shortcut", si, ci), b, &card.title);
+            plate(ui, b, 12.0, down);
+            // Cover art or color placeholder.
+            let art_rect = sub(b, 5.0, 5.0, H - 10.0, H - 10.0);
+            if let Some(id) = self.home_thumbs.get(si).and_then(|row| row.get(ci)).copied().flatten()
+            {
+                if card.round {
+                    ui.painter()
+                        .image(art_rect, Corner::Capsule, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                } else {
+                    ui.painter()
+                        .image(art_rect, 8.0, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                }
+            } else {
+                let c = card
+                    .color
+                    .map_or(Color::white(0.15), |hex| Color::hex(hex));
+                if card.round {
+                    ui.painter().fill(art_rect, Corner::Capsule, c);
+                } else {
+                    ui.painter().fill(art_rect, 8.0, c);
+                }
+            }
+            let label_rect = sub(b, H + 3.0, 4.0, b.width() - H - 10.0, H - 8.0);
+            wrapped(
+                ui,
+                label_rect,
+                &card.title,
+                13.5,
+                Weight::Semibold,
+                WHITE,
+            );
+            if tapped {
+                self.tap_spotify_card(ui, card);
+            }
+        }
+    }
+
+    /// A horizontal shelf of Spotify home cards.
+    fn spotify_shelf(&mut self, ui: &mut Ui, si: usize, sec: &catalog::HomeSection) {
+        let w = ((ui.available_width() - PAD - 24.0) / 2.35)
+            .clamp(124.0, 168.0)
+            .round();
+        let a = row(ui, w + 50.0);
+        if !a.intersects(&ui.clip) {
+            return;
+        }
+        ui.in_rect(("sp-shelf", si), a, |ui| {
+            ScrollArea::horizontal().height(a.height()).show(ui, |ui| {
+                ui.spacing = 0.0;
+                ui.allocate(vec2(PAD, 1.0));
+                for ci in 0..sec.cards.len() {
+                    if ci > 0 {
+                        ui.allocate(vec2(12.0, 1.0));
+                    }
+                    self.spotify_card(ui, si, ci, &sec.cards[ci], w);
+                }
+                ui.allocate(vec2(PAD, 1.0));
+            });
+        });
+    }
+
+    /// A single Spotify home card in a shelf.
+    fn spotify_card(
+        &mut self,
+        ui: &mut Ui,
+        si: usize,
+        ci: usize,
+        card: &catalog::Card,
+        w: f32,
+    ) {
+        let a = ui.allocate(vec2(w, w + 50.0));
+        if !a.intersects(&ui.clip) {
+            return;
+        }
+        let (tapped, down) = tap(ui, ("sp-card", si, ci), a, &card.title);
+        let art_rect = sub(a, 0.0, 0.0, w, w).shrink(3.0 * down);
+        let radius = if card.round { w * 0.5 } else { 14.0 };
+        if let Some(id) = self.home_thumbs.get(si).and_then(|row| row.get(ci)).copied().flatten() {
+            ui.painter()
+                .image(art_rect, radius, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+        } else {
+            let c = card
+                .color
+                .map_or(Color::white(0.10), |hex| Color::hex(hex));
+            ui.painter().fill(art_rect, radius, c);
+        }
+
+        text(
+            ui,
+            sub(a, 2.0, w + 7.0, w - 4.0, 21.0),
+            &card.title,
+            14.5,
+            Weight::Semibold,
+            WHITE,
+        );
+        text(
+            ui,
+            sub(a, 2.0, w + 29.0, w - 4.0, 19.0),
+            &card.subtitle,
+            13.0,
+            Weight::Regular,
+            MUTED,
+        );
+        if tapped {
+            self.tap_spotify_card(ui, card);
+        }
+    }
+
+    fn tap_spotify_card(&mut self, ui: &mut Ui, card: &catalog::Card) {
+        if let Some(ref track) = card.track {
+            let ot = crate::streaming::OnlineTrack {
+                title: track.title.clone(),
+                artist: track.artist_names.clone(),
+                album: track
+                    .album
+                    .as_ref()
+                    .map_or_else(String::new, |a| a.name.clone()),
+                seconds: track.duration_ms as f32 / 1000.0,
+                uri: track.uri.clone(),
+                art_url: track.art.pick(300),
+                cover: None,
+            };
+            self.play_online(ui.ctx, &[ot], 0);
+            ui.ctx.request_relayout();
+        } else if card.uri.contains(":playlist:")
+            || card.uri.contains(":album:")
+            || card.uri.contains(":artist:")
+        {
+            self.open_spotify_detail(&card.uri);
+            ui.ctx.request_relayout();
+        }
+    }
+
+    /// Two columns of small plates from local library.
     fn shortcuts(&mut self, ui: &mut Ui, list: &[usize]) {
         const H: f32 = 58.0;
         const GAP: f32 = 8.0;
