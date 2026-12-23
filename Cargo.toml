@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rustify-proto",
+    "crates/rustify-playplay",
     "crates/rustify-core",
     "crates/rustify-audio",
     "crates/rustify-player",
