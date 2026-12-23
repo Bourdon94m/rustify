@@ -13,13 +13,14 @@ pub enum Tab {
     Home,
     Search,
     Library,
+    Settings,
 }
 
 /// Each tab keeps the pages opened on it. The player lies over all of them.
 #[derive(Default)]
 pub struct Nav {
     pub tab: Tab,
-    stacks: [Vec<usize>; 3],
+    stacks: [Vec<usize>; 4],
     pub player: bool,
     pub queue: bool,
 }

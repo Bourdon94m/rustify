@@ -8,8 +8,8 @@ use crate::state::Tab;
 
 /// Height of the tab bar of rust-glass.
 const TABS: f32 = 62.0;
-/// Its width with three tabs.
-const TABS_WIDE: f32 = 248.0;
+/// Its width with four tabs.
+const TABS_WIDE: f32 = 320.0;
 const MINI: f32 = 64.0;
 const GAP: f32 = 8.0;
 
@@ -41,8 +41,9 @@ impl Rustify {
             (Icon::Home, "Home"),
             (Icon::Search, "Search"),
             (Icon::Library, "Library"),
+            (Icon::Gear, "Settings"),
         ];
-        let all = [Tab::Home, Tab::Search, Tab::Library];
+        let all = [Tab::Home, Tab::Search, Tab::Library, Tab::Settings];
         let mut chosen = self.nav.tab as usize;
         let changed = TabBar::new(&mut chosen, &tabs).show_at(ctx, Id::new("tabs"), center);
         // A second press on the tab that is shown goes back to its first page.

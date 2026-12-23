@@ -66,6 +66,12 @@ impl Streaming {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn logout(&self) {
+        let _ = rustify_core::login::logout();
+        self.set_state(LoginState::LoggedOut);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn set_state(&self, new: LoginState) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = new;
     }

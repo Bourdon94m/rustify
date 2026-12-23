@@ -6,6 +6,7 @@ mod home;
 mod library;
 mod player;
 mod search;
+mod settings;
 
 use rust_glass::context::Order;
 use rust_glass::prelude::*;
@@ -119,6 +120,7 @@ impl Rustify {
                         (None, Tab::Home) => self.home(ui),
                         (None, Tab::Search) => self.search(ui),
                         (None, Tab::Library) => self.library(ui),
+                        (None, Tab::Settings) => self.settings_screen(ui),
                     }
                 });
             // Night under the floating bars and the status bar, so that what scrolls past does

@@ -133,6 +133,12 @@ pub struct Rustify {
     /// Raw cover bytes for detail tracks, used when starting playback.
     pub(crate) detail_track_bytes: Vec<Option<Vec<u8>>>,
     detail_track_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    pub(crate) audio_quality: usize,
+    pub(crate) cache_limit_mb: u32,
+    pub(crate) eq_enabled: bool,
+    pub(crate) eq_gains: [f32; 6],
+    pub(crate) eq_preset: usize,
+    pub(crate) eq_effect: usize,
 }
 
 impl Default for Rustify {
@@ -186,6 +192,12 @@ impl Rustify {
             detail_track_thumbs: Vec::new(),
             detail_track_bytes: Vec::new(),
             detail_track_thumb_receiver: None,
+            audio_quality: rustify_core::spclient::audio_quality().index(),
+            cache_limit_mb: 512,
+            eq_enabled: false,
+            eq_gains: [0.0; 6],
+            eq_preset: 0,
+            eq_effect: 0,
         }
     }
 
@@ -213,6 +225,12 @@ impl Rustify {
         self.device
             .as_ref()
             .map_or(Gate::Open, |d| d.gate(&self.playback.library))
+    }
+
+    pub(crate) fn apply_eq(&self) {
+        let mut cfg = rustify_audio::eq::EqConfig::basic(self.eq_enabled, self.eq_gains);
+        cfg.effect = rustify_audio::eq::EqEffect::from_index(self.eq_effect);
+        self.deck.eq().configure(cfg);
     }
 
     pub fn init_streaming(&mut self, data_dir: PathBuf) {

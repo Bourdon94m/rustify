@@ -97,6 +97,10 @@ fn open_streaming(
 }
 
 impl Deck {
+    pub fn eq(&self) -> &Arc<EqShared> {
+        &self.eq
+    }
+
     pub fn is_open(&self) -> bool {
         self.slot.is_some()
     }
