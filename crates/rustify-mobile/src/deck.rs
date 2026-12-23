@@ -1,4 +1,4 @@
-//! The sound of real files: one [`Player`] that follows what [`Playback`] says.
+//! The sound of real files and streams: one [`Player`] that follows what [`Playback`] says.
 //!
 //! Files are opened on a thread of their own. While paused there is no player and no audio
 //! stream: playing again opens the file where it stopped.
@@ -11,6 +11,13 @@ use std::time::{Duration, Instant};
 use rustify_audio::{EqShared, Player, StreamDecoder};
 
 use crate::state::Playback;
+use crate::streaming::Streaming;
+
+#[derive(Clone, PartialEq, Eq)]
+enum TrackId {
+    Path(PathBuf),
+    Uri(String),
+}
 
 enum State {
     Opening(Receiver<Result<Player, String>>),
@@ -18,31 +25,35 @@ enum State {
 }
 
 struct Slot {
-    path: PathBuf,
+    id: TrackId,
     state: State,
 }
 
-#[derive(Default)]
 pub struct Deck {
     slot: Option<Slot>,
     eq: Arc<EqShared>,
-    /// Songs in a row that could not be played.
     failures: usize,
-    /// Another app wants the music quieter for a moment.
     pub duck: bool,
-    /// The output went away: no new stream before this time.
     moving: Option<Instant>,
+    pub streaming: Option<Arc<Streaming>>,
 }
 
-/// Android says that headphones are gone about when their stream dies. This long is left for
-/// it to say so before the song goes on wherever the sound goes now.
-const SETTLE: Duration = Duration::from_millis(700);
+impl Default for Deck {
+    fn default() -> Self {
+        Self {
+            slot: None,
+            eq: Arc::default(),
+            failures: 0,
+            duck: false,
+            moving: None,
+            streaming: None,
+        }
+    }
+}
 
-/// How loud the music stays while another app speaks.
+const SETTLE: Duration = Duration::from_millis(700);
 const DUCKED: f32 = 0.25;
 
-/// Opens `path` at `seconds`. The player comes paused, so that one that is no longer wanted
-/// is never heard.
 fn open(path: &Path, seconds: f32, eq: Arc<EqShared>) -> Receiver<Result<Player, String>> {
     let (send, receive) = channel();
     let path = path.to_owned();
@@ -55,20 +66,42 @@ fn open(path: &Path, seconds: f32, eq: Arc<EqShared>) -> Receiver<Result<Player,
             }
             Ok(player)
         });
-        // Nobody waits any more if the listener moved on.
+        let _ = send.send(made);
+    });
+    receive
+}
+
+fn open_streaming(
+    uri: &str,
+    seconds: f32,
+    eq: Arc<EqShared>,
+    streaming: Arc<Streaming>,
+) -> Receiver<Result<Player, String>> {
+    let (send, receive) = channel();
+    let uri = uri.to_owned();
+    std::thread::spawn(move || {
+        let made = streaming.fetch(&uri).and_then(|data| {
+            StreamDecoder::audio(data)
+                .and_then(|reader| {
+                    let player = Player::play_decoder(reader, 0, None, eq, 1.0, "Rustify")?;
+                    player.pause();
+                    if seconds > 0.0 {
+                        player.seek_ms((seconds * 1000.0) as u64).map_err(|e| e)?;
+                    }
+                    Ok(player)
+                })
+        });
         let _ = send.send(made);
     });
     receive
 }
 
 impl Deck {
-    /// Whether an audio stream exists or is being made.
     pub fn is_open(&self) -> bool {
         self.slot.is_some()
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    /// Whether a file is being opened, so that the next look should be soon.
     pub fn is_opening(&self) -> bool {
         self.moving.is_some()
             || matches!(
@@ -80,7 +113,6 @@ impl Deck {
             )
     }
 
-    /// Fades out and closes the stream, away from the thread that draws.
     fn release(&mut self) {
         if let Some(Slot {
             state: State::Ready(player),
@@ -91,21 +123,26 @@ impl Deck {
         }
     }
 
-    /// Brings the sound and `playback` in line: what the listener did goes to the player, where
-    /// the player is comes back. Returns what to tell the listener, if something went wrong.
-    ///
-    /// Call it often while something plays: it is also what starts the next song.
     pub fn sync(&mut self, playback: &mut Playback) -> Option<String> {
         let mut trouble = None;
         loop {
             let moved = std::mem::take(&mut playback.moved);
             let library = playback.library.clone();
             let track = playback.current().map(|t| &library.tracks[t]);
-            let Some((track, path)) = track.and_then(|t| Some((t, t.path.as_ref()?))) else {
+            let wanted = track.and_then(|t| {
+                if let Some(path) = &t.path {
+                    Some((t, TrackId::Path(path.clone())))
+                } else if let Some(uri) = &t.uri {
+                    Some((t, TrackId::Uri(uri.clone())))
+                } else {
+                    None
+                }
+            });
+            let Some((track, track_id)) = wanted else {
                 self.release();
                 return trouble;
             };
-            if self.slot.as_ref().is_some_and(|s| &s.path != path) {
+            if self.slot.as_ref().is_some_and(|s| s.id != track_id) {
                 self.release();
             }
             if !playback.playing {
@@ -127,11 +164,11 @@ impl Deck {
                     if self.moving.is_some_and(|at| Instant::now() < at) {
                         return trouble;
                     }
-                    self.start(path, playback.position);
+                    self.start_track(&track_id, playback.position);
                     return trouble;
                 }
                 Some(State::Opening(_)) if moved => {
-                    self.start(path, playback.position);
+                    self.start_track(&track_id, playback.position);
                     return trouble;
                 }
                 Some(State::Opening(receive)) => match receive.try_recv() {
@@ -142,7 +179,7 @@ impl Deck {
                         self.moving = None;
                         self.failures = 0;
                         self.slot = Some(Slot {
-                            path: path.clone(),
+                            id: track_id,
                             state: State::Ready(Box::new(player)),
                         });
                         return trouble;
@@ -157,8 +194,6 @@ impl Deck {
                             Err(e) => e,
                         }
                     } else if player.is_lost() {
-                        // Headphones out, or in: the song moves to the new output. If they were
-                        // pulled, Android says so and the pause comes before that.
                         playback.position = player.position_ms() as f32 / 1000.0;
                         self.slot = None;
                         self.moving = Some(Instant::now() + SETTLE);
@@ -183,18 +218,20 @@ impl Deck {
                     }
                 }
             };
-            eprintln!("rustify: {}: {failed}", path.display());
+            let label = match &track_id {
+                TrackId::Path(p) => p.display().to_string(),
+                TrackId::Uri(u) => u.clone(),
+            };
+            eprintln!("rustify: {label}: {failed}");
             if self.moving.take().is_some() {
-                // Not the song's fault: there is nowhere to play it.
                 self.release();
                 playback.pause();
                 return Some("The audio output is not available. Playback is paused.".into());
             }
-            trouble = Some(format!("Can't play \u{201c}{}\u{201d}", track.title));
+            trouble = Some(format!("Can\u{2019}t play \u{201c}{}\u{201d}", track.title));
             self.release();
             self.failures += 1;
             if self.failures >= playback.queue.len() {
-                // Nothing in the queue can be played: stop instead of going round.
                 playback.pause();
             } else {
                 playback.next();
@@ -202,10 +239,20 @@ impl Deck {
         }
     }
 
-    fn start(&mut self, path: &Path, seconds: f32) {
+    fn start_track(&mut self, id: &TrackId, seconds: f32) {
+        let receiver = match id {
+            TrackId::Path(path) => open(path, seconds, self.eq.clone()),
+            TrackId::Uri(uri) => {
+                if let Some(streaming) = &self.streaming {
+                    open_streaming(uri, seconds, self.eq.clone(), streaming.clone())
+                } else {
+                    return;
+                }
+            }
+        };
         self.slot = Some(Slot {
-            path: path.to_owned(),
-            state: State::Opening(open(path, seconds, self.eq.clone())),
+            id: id.clone(),
+            state: State::Opening(receiver),
         });
     }
 }

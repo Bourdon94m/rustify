@@ -68,6 +68,7 @@ pub(crate) fn run(android: AndroidApp) {
         );
         if let Some(private) = android.internal_data_path() {
             app.remember_in(&private.join("state.txt"));
+            app.init_streaming(private.to_path_buf());
         }
         let app = Arc::new(Mutex::new(app));
         let (sender, receiver) = channel();

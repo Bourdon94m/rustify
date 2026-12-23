@@ -193,15 +193,18 @@ impl Rustify {
     pub fn status(&self) -> Status {
         let playback = &self.playback;
         let library = Arc::clone(&playback.library);
-        let Some((track, path)) = playback
+        let Some(track) = playback
             .current()
             .and_then(|t| library.tracks.get(t))
-            .and_then(|t| Some((t, t.path.clone()?)))
         else {
             return Status::default();
         };
+        let has_source = track.path.is_some() || track.uri.is_some();
+        if !has_source {
+            return Status::default();
+        }
         Status {
-            track: Some(path),
+            track: track.path.clone(),
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: library.name(track.album).to_owned(),

@@ -23,6 +23,8 @@ pub struct Track {
     pub path: Option<PathBuf>,
     /// Empty if unknown.
     pub genre: &'static str,
+    /// Spotify track URI for online tracks.
+    pub uri: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -209,6 +211,7 @@ impl Library {
                 seconds: r.tags.duration_ms.unwrap_or(0) as f32 / 1000.0,
                 path: Some(r.path),
                 genre: "",
+                uri: None,
             })
             .collect();
         Self {
@@ -230,6 +233,7 @@ impl Library {
                     seconds: t.seconds as f32,
                     path: None,
                     genre: sample::genre(t.album),
+                    uri: None,
                 })
                 .collect(),
             collections: sample::COLLECTIONS

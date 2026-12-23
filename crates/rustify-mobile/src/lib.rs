@@ -18,6 +18,7 @@ mod screens;
 mod service;
 pub mod session;
 pub mod state;
+pub mod streaming;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,7 @@ use rust_glass::prelude::*;
 pub use device::{Access, Gate};
 use library::Library;
 use state::{Nav, Playback};
+use streaming::Streaming;
 
 /// The parts of the screen the system keeps for itself, in points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -80,6 +82,7 @@ pub struct Rustify {
     interrupted: bool,
     /// What is kept between runs. `None` keeps nothing.
     keeper: Option<session::Keeper>,
+    streaming: Option<Arc<Streaming>>,
 }
 
 impl Default for Rustify {
@@ -108,6 +111,7 @@ impl Rustify {
             said: None,
             interrupted: false,
             keeper: None,
+            streaming: None,
         }
     }
 
@@ -135,6 +139,12 @@ impl Rustify {
         self.device
             .as_ref()
             .map_or(Gate::Open, |d| d.gate(&self.playback.library))
+    }
+
+    pub fn init_streaming(&mut self, data_dir: PathBuf) {
+        let s = Arc::new(Streaming::new(data_dir));
+        self.deck.streaming = Some(s.clone());
+        self.streaming = Some(s);
     }
 
     /// Whether there is an audio stream, or one on its way.

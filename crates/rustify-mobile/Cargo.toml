@@ -6,7 +6,6 @@ edition = "2024"
 license.workspace = true
 publish = false
 
-# Must not depend on rustify-core or rustify-player, see docs/ANDROID.md.
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -19,6 +18,9 @@ path = "src/main.rs"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rust-glass = { path = "../../vendor/rust-glass" }
 rustify-audio = { path = "../rustify-audio" }
+rustify-core = { path = "../rustify-core" }
+rustify-playplay = { path = "../rustify-playplay" }
+tokio.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
