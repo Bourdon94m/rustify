@@ -20,6 +20,7 @@ rust-glass = { path = "../../vendor/rust-glass" }
 rustify-audio = { path = "../rustify-audio" }
 rustify-core = { path = "../rustify-core" }
 rustify-playplay = { path = "../rustify-playplay" }
+reqwest.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]

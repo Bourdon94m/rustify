@@ -6,7 +6,8 @@
         android:version="0x400003"
         android:required="true" />
 
-    <!-- To play the audio files in Music/Rustify. No INTERNET: nothing leaves the phone. -->
+    <!-- To play local audio files and stream from Spotify. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"

@@ -6,12 +6,14 @@ use super::{section, title};
 use crate::Rustify;
 use crate::kit::*;
 use crate::library::Kind;
+use crate::streaming::LoginState;
 
 const FACETS: [&str; 3] = ["All", "Playlists", "Albums"];
 
 impl Rustify {
     pub(super) fn home(&mut self, ui: &mut Ui) {
         title(ui, "Good evening");
+        self.login_banner(ui);
         ui.space(4.0);
         if let Some(n) = chips(ui, &FACETS, self.facet) {
             self.facet = n;
@@ -116,6 +118,98 @@ impl Rustify {
                 ui.allocate(vec2(PAD, 1.0));
             });
         });
+    }
+
+    fn login_banner(&mut self, ui: &mut Ui) {
+        let Some(streaming) = &self.streaming else {
+            return;
+        };
+        let state = streaming.login_state();
+        match state {
+            LoginState::LoggedIn { .. } => {}
+            LoginState::LoggedOut => {
+                ui.space(12.0);
+                let a = padded_row(ui, 64.0);
+                plate(ui, a, 16.0, 0.0);
+                let inner = a.shrink2(vec2(16.0, 0.0));
+                text(
+                    ui,
+                    sub(inner, 0.0, 10.0, inner.width() - 110.0, 22.0),
+                    "Stream from Spotify",
+                    16.0,
+                    Weight::Semibold,
+                    WHITE,
+                );
+                text(
+                    ui,
+                    sub(inner, 0.0, 34.0, inner.width() - 110.0, 19.0),
+                    "Sign in to search and play online.",
+                    13.0,
+                    Weight::Regular,
+                    MUTED,
+                );
+                let btn = sub(inner, inner.width() - 100.0, 12.0, 100.0, 40.0);
+                let (tapped, down) = tap(ui, "login-btn", btn, "Connect");
+                let b = btn.shrink(2.0 * down);
+                ui.painter().fill(b, Corner::Capsule, ACCENT);
+                centered(ui, b, "Connect", 14.0, Weight::Semibold, INK);
+                if tapped {
+                    if let Some(s) = &self.streaming {
+                        s.start_login();
+                    }
+                    ui.ctx.request_relayout();
+                }
+            }
+            LoginState::Pending { user_code, uri: _ } => {
+                ui.space(12.0);
+                let a = padded_row(ui, 88.0);
+                plate(ui, a, 16.0, 0.0);
+                let inner = a.shrink2(vec2(16.0, 0.0));
+                text(
+                    ui,
+                    sub(inner, 0.0, 10.0, inner.width(), 22.0),
+                    "Enter this code on spotify.com/pair",
+                    14.0,
+                    Weight::Regular,
+                    MUTED,
+                );
+                centered(
+                    ui,
+                    sub(inner, 0.0, 38.0, inner.width(), 36.0),
+                    &user_code,
+                    28.0,
+                    Weight::Bold,
+                    ACCENT,
+                );
+                ui.ctx
+                    .request_repaint_after(std::time::Duration::from_secs(2));
+            }
+            LoginState::Failed(ref msg) => {
+                ui.space(12.0);
+                let a = padded_row(ui, 64.0);
+                plate(ui, a, 16.0, 0.0);
+                let inner = a.shrink2(vec2(16.0, 0.0));
+                text(
+                    ui,
+                    sub(inner, 0.0, 10.0, inner.width() - 90.0, 22.0),
+                    msg,
+                    14.0,
+                    Weight::Regular,
+                    PINK,
+                );
+                let btn = sub(inner, inner.width() - 80.0, 12.0, 80.0, 40.0);
+                let (tapped, down) = tap(ui, "retry-btn", btn, "Retry");
+                let b = btn.shrink(2.0 * down);
+                ui.painter().fill(b, Corner::Capsule, Color::white(0.13));
+                centered(ui, b, "Retry", 14.0, Weight::Semibold, WHITE);
+                if tapped {
+                    if let Some(s) = &self.streaming {
+                        s.start_login();
+                    }
+                    ui.ctx.request_relayout();
+                }
+            }
+        }
     }
 
     fn card(&mut self, ui: &mut Ui, n: usize, w: f32) {

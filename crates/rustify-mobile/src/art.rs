@@ -250,6 +250,27 @@ pub fn artwork(path: &Path, album: usize) -> Vec<u8> {
     picture(&embedded(path).unwrap_or_else(|| cover(album, false))).cover
 }
 
+pub fn from_jpeg(data: &[u8]) -> Option<Picture> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    reader.limits(limits);
+    let side = COVER as u32;
+    let square = reader
+        .decode()
+        .ok()?
+        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    let rgb: Vec<Rgb> = square
+        .pixels()
+        .map(|p| p.0.map(|v| v as f32 / 255.0))
+        .collect();
+    Some(picture(&rgb))
+}
+
 fn worn(library: &Library, embedded: fn(&Path) -> Option<Vec<Rgb>>) -> Pictures {
     let file = |t: usize| library.tracks[t].path.as_deref();
     let mut tracks: Vec<usize> = library.tracks.iter().map(|t| t.album).collect();
@@ -315,7 +336,28 @@ impl Art {
 
     /// The picture track `t` wears.
     pub fn of(&self, t: usize) -> usize {
-        self.tracks[t]
+        self.tracks.get(t).copied().unwrap_or(0)
+    }
+
+    /// Number of pictures currently loaded.
+    pub fn picture_count(&self) -> usize {
+        self.covers.len()
+    }
+
+    /// Appends new pictures and maps new tracks to absolute picture indices.
+    pub fn extend(
+        &mut self,
+        ctx: &mut Context,
+        pictures: Vec<Picture>,
+        new_track_arts: Vec<usize>,
+    ) {
+        for p in pictures {
+            self.covers
+                .push(ctx.add_image(COVER as u32, COVER as u32, p.cover));
+            self.walls
+                .push(ctx.add_image(WALL as u32, WALL as u32, p.wall));
+        }
+        self.tracks.extend(new_track_arts);
     }
 
     /// Paints picture `n`, that of collection `n` or of [`Art::of`] a track, into `a`.

@@ -3225,6 +3225,7 @@ dependencies = [
  "image",
  "jni",
  "png",
+ "reqwest",
  "rust-glass",
  "rustify-audio",
  "rustify-core",

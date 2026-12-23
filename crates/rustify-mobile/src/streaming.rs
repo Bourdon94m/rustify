@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rustify_core::{
-    ApiClient, AudioCache, AuthSession, SpClient,
-    await_device_login, load_stored_session,
+    ApiClient, AudioCache, AuthSession, Pathfinder, SpClient,
+    await_device_login, catalog, load_stored_session,
 };
 
 #[derive(Clone)]
@@ -14,10 +14,25 @@ pub enum LoginState {
     Failed(String),
 }
 
+pub struct OnlineTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub seconds: f32,
+    pub uri: String,
+    pub art_url: Option<String>,
+    pub cover: Option<Vec<u8>>,
+}
+
+struct Session {
+    sp: SpClient,
+    pathfinder: Pathfinder,
+}
+
 pub struct Streaming {
     rt: tokio::runtime::Runtime,
     state: Arc<Mutex<LoginState>>,
-    sp: Arc<Mutex<Option<SpClient>>>,
+    session: Arc<Mutex<Option<Session>>>,
     cache: Option<AudioCache>,
 }
 
@@ -36,11 +51,11 @@ impl Streaming {
         let _ = std::fs::create_dir_all(&cache_dir);
         let cache = Some(AudioCache::new(cache_dir, 512 * 1024 * 1024));
         let state = Arc::new(Mutex::new(LoginState::LoggedOut));
-        let sp = Arc::new(Mutex::new(None));
+        let session = Arc::new(Mutex::new(None));
         let mut streaming = Self {
             rt,
             state,
-            sp,
+            session,
             cache,
         };
         streaming.try_restore();
@@ -55,16 +70,19 @@ impl Streaming {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = new;
     }
 
-    fn set_sp(&self, client: Option<SpClient>) {
-        *self.sp.lock().unwrap_or_else(|e| e.into_inner()) = client;
+    fn set_session(&self, api: ApiClient) {
+        let pathfinder = Pathfinder::new(api.clone());
+        let sp = SpClient::new(api);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Session { sp, pathfinder });
     }
 
     fn try_restore(&mut self) {
         if let Some(stored) = load_stored_session() {
             match self.rt.block_on(AuthSession::from_default()) {
-                Ok(session) => {
-                    let api = ApiClient::from_session(&session);
-                    self.set_sp(Some(SpClient::new(api)));
+                Ok(auth) => {
+                    let api = ApiClient::from_session(&auth);
+                    self.set_session(api);
                     self.set_state(LoginState::LoggedIn {
                         username: stored.username,
                     });
@@ -78,7 +96,7 @@ impl Streaming {
 
     pub fn start_login(&self) {
         let state = self.state.clone();
-        let sp = self.sp.clone();
+        let session = self.session.clone();
         self.rt.spawn(async move {
             let scope = rustify_core::login::DEFAULT_SCOPES;
             let state2 = state.clone();
@@ -92,13 +110,15 @@ impl Streaming {
             })
             .await;
             match result {
-                Ok(session) => {
-                    let username = session.username.clone();
+                Ok(login) => {
+                    let username = login.username.clone();
                     match AuthSession::from_default().await {
                         Ok(auth) => {
                             let api = ApiClient::from_session(&auth);
-                            *sp.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(SpClient::new(api));
+                            let pathfinder = Pathfinder::new(api.clone());
+                            let sp = SpClient::new(api);
+                            *session.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(Session { sp, pathfinder });
                             *state.lock().unwrap_or_else(|e| e.into_inner()) =
                                 LoginState::LoggedIn { username };
                         }
@@ -116,12 +136,48 @@ impl Streaming {
         });
     }
 
-    pub fn fetch(&self, uri: &str) -> Result<Arc<Vec<u8>>, String> {
-        let sp = self
-            .sp
+    pub fn search(&self, query: &str) -> Result<Vec<OnlineTrack>, String> {
+        let session = self
+            .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .as_ref()
+            .map(|s| s.pathfinder.clone());
+        let Some(pathfinder) = session else {
+            return Err("not logged in".into());
+        };
+        let result = self
+            .rt
+            .block_on(pathfinder.search_desktop(query))
+            .map_err(|e| e.to_string())?;
+        let data = catalog::parse_search(&result, query);
+        let tracks: Vec<OnlineTrack> = data
+            .tracks
+            .into_iter()
+            .filter(|t| t.playable)
+            .map(|t| OnlineTrack {
+                title: t.title,
+                artist: t.artist_names,
+                album: t
+                    .album
+                    .as_ref()
+                    .map_or_else(String::new, |a| a.name.clone()),
+                seconds: t.duration_ms as f32 / 1000.0,
+                uri: t.uri,
+                art_url: t.art.pick(300),
+                cover: None,
+            })
+            .collect();
+        Ok(tracks)
+    }
+
+    pub fn fetch(&self, uri: &str) -> Result<Arc<Vec<u8>>, String> {
+        let sp = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.sp.clone());
         let Some(sp) = sp else {
             return Err("not logged in".into());
         };
