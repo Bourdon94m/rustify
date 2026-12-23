@@ -2,6 +2,7 @@
 
 use rust_glass::context::Order;
 use rust_glass::prelude::*;
+use rust_glass::widgets::scroll::{scroll_to, set_scroll_offset};
 
 use super::nothing;
 use crate::Rustify;
@@ -123,8 +124,16 @@ impl Rustify {
         self.player_header(ui, places.header);
         if self.nav.queue {
             self.queue(ui, places.queue);
+        } else if self.nav.lyrics {
+            let track = &self.playback.library.tracks[t];
+            if let Some(uri) = &track.uri {
+                if uri.starts_with("spotify:track:") {
+                    let uri = uri.clone();
+                    self.load_lyrics_for(&uri);
+                }
+            }
+            self.lyrics_panel(ui, places.queue);
         } else {
-            // The cover rests a little smaller while nothing plays.
             let rest = ui
                 .ctx
                 .animate_bool(id.with("rest"), !self.playback.playing, Tuning::SMOOTH);
@@ -133,7 +142,7 @@ impl Rustify {
             self.art.paint(ui, art, album, 22.0);
         }
         self.controls(ui, places.controls, t);
-        self.queue_button(ui, places.queue_button);
+        self.player_bottom_buttons(ui, places.queue_button);
     }
 
     fn player_header(&mut self, ui: &mut Ui, a: Rect) {
@@ -345,35 +354,49 @@ impl Rustify {
         );
     }
 
-    fn queue_button(&mut self, ui: &mut Ui, a: Rect) {
-        let open = self.nav.queue;
-        let (tapped, down) = tap(ui, "queue", a, "Queue");
-        let b = a.shrink(2.0 * down);
-        let material = ui.ctx.theme.regular;
-        ui.glass(
-            ui.make_id("queue glass"),
-            b,
-            Corner::Capsule,
-            material,
-            false,
-        );
-        if open {
-            ui.painter().fill(b, Corner::Capsule, WHITE);
+    fn player_bottom_buttons(&mut self, ui: &mut Ui, a: Rect) {
+        let half = (a.width() - 8.0) * 0.5;
+        let left = rect(a.min.x, a.min.y, half, a.height());
+        let right = rect(a.min.x + half + 8.0, a.min.y, half, a.height());
+
+        // Lyrics button
+        {
+            let open = self.nav.lyrics;
+            let (tapped, down) = tap(ui, "lyrics-btn", left, "Lyrics");
+            let b = left.shrink(2.0 * down);
+            let material = ui.ctx.theme.regular;
+            ui.glass(ui.make_id("lyrics glass"), b, Corner::Capsule, material, false);
+            if open {
+                ui.painter().fill(b, Corner::Capsule, WHITE);
+            }
+            let color = if open { INK } else { WHITE };
+            ui.painter().icon(vec2(b.min.x + 28.0, b.center().y), 19.0, Icon::Lyrics, color);
+            text(ui, sub(b, 46.0, 0.0, b.width() - 50.0, b.height()), "Lyrics", 14.0, Weight::Semibold, color);
+            if tapped {
+                self.nav.lyrics = !open;
+                if self.nav.lyrics { self.nav.queue = false; }
+                ui.ctx.request_relayout();
+            }
         }
-        let color = if open { INK } else { WHITE };
-        ui.painter()
-            .icon(vec2(b.min.x + 36.0, b.center().y), 21.0, Icon::Queue, color);
-        text(
-            ui,
-            sub(b, 56.0, 0.0, b.width() - 62.0, b.height()),
-            "Queue",
-            15.0,
-            Weight::Semibold,
-            color,
-        );
-        if tapped {
-            self.nav.queue = !open;
-            ui.ctx.request_relayout();
+
+        // Queue button
+        {
+            let open = self.nav.queue;
+            let (tapped, down) = tap(ui, "queue", right, "Queue");
+            let b = right.shrink(2.0 * down);
+            let material = ui.ctx.theme.regular;
+            ui.glass(ui.make_id("queue glass"), b, Corner::Capsule, material, false);
+            if open {
+                ui.painter().fill(b, Corner::Capsule, WHITE);
+            }
+            let color = if open { INK } else { WHITE };
+            ui.painter().icon(vec2(b.min.x + 28.0, b.center().y), 19.0, Icon::Queue, color);
+            text(ui, sub(b, 46.0, 0.0, b.width() - 50.0, b.height()), "Queue", 14.0, Weight::Semibold, color);
+            if tapped {
+                self.nav.queue = !open;
+                if self.nav.queue { self.nav.lyrics = false; }
+                ui.ctx.request_relayout();
+            }
         }
     }
 
@@ -454,5 +477,115 @@ impl Rustify {
                     }
                 });
         });
+    }
+
+    fn lyrics_panel(&mut self, ui: &mut Ui, a: Rect) {
+        use std::rc::Rc;
+        let Some(l) = &self.lyrics else {
+            if self.lyrics_loading {
+                centered(ui, a, "Loading lyrics\u{2026}", 16.0, Weight::Semibold, MUTED);
+            } else {
+                centered(ui, a, "Lyrics unavailable", 18.0, Weight::Bold, MUTED);
+            }
+            return;
+        };
+        if l.lines.is_empty() {
+            centered(ui, a, "Instrumental", 20.0, Weight::Bold, MUTED);
+            return;
+        }
+        let synced = l.sync_type != "UNSYNCED";
+        let pos_ms = (self.playback.position * 1000.0) as u64;
+        let active = if synced {
+            l.lines
+                .partition_point(|x| x.start_ms <= pos_ms)
+                .checked_sub(1)
+        } else {
+            None
+        };
+        let b = sub(a, PAD, 0.0, a.width() - 2.0 * PAD, a.height());
+        let style = TextStyle::new(22.0).weight(Weight::Bold).wrap(b.width() - 12.0);
+        let id = ui.make_id("lyrics-panel");
+        let heights: Rc<Vec<f32>> = ui.ctx.try_get(id.with("h")).unwrap_or_else(|| {
+            let v = Rc::new(
+                l.lines
+                    .iter()
+                    .map(|line| ui.layout_text(&line.words, &style).size.y.max(22.0) + 14.0)
+                    .collect::<Vec<_>>(),
+            );
+            ui.ctx.set(id.with("h"), v.clone());
+            v
+        });
+        let lead = if synced { (b.height() - heights[0]).max(0.0) * 0.5 } else { 0.0 };
+        let tail = if synced {
+            (b.height() - heights.last().copied().unwrap_or(0.0)).max(0.0) * 0.5
+        } else {
+            0.0
+        };
+        let n = active.unwrap_or(0);
+        let manual = id.with("manual");
+        if ui.ctx.input.scroll.y != 0.0 && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
+            ui.ctx.set(manual, ui.ctx.time + 3.0);
+        }
+        let resume = ui.ctx.try_get::<f64>(manual).unwrap_or(0.0);
+        let last = ui.ctx.try_get::<usize>(id.with("last"));
+        let follow =
+            synced && ui.ctx.time >= resume && (last != Some(n) || resume > 0.0);
+        ScrollArea::new()
+            .id("lyrics-lines")
+            .height(b.height())
+            .fade(20.0, 20.0)
+            .show(ui, |ui| {
+                ui.spacing = 0.0;
+                ui.space(lead);
+                for (i, line) in l.lines.iter().enumerate() {
+                    let r = row(ui, heights[i]);
+                    if !ui.clip.intersects(&r) {
+                        continue;
+                    }
+                    let on = synced && active == Some(i);
+                    let words = if line.words.trim().is_empty() {
+                        "\u{2022}  \u{2022}  \u{2022}"
+                    } else {
+                        &line.words
+                    };
+                    let distance = ((r.center().y - b.center().y) / b.height()).abs();
+                    let color = if !synced || on {
+                        WHITE
+                    } else {
+                        let dim = (0.43 - distance * 0.78).clamp(0.16, 0.43);
+                        Color::white(dim)
+                    };
+                    let layout = ui.layout_text(words, &style);
+                    let x = r.left() + 4.0;
+                    ui.painter()
+                        .text(vec2(x, r.center().y - layout.size.y * 0.5), &layout, color);
+                }
+                ui.space(tail);
+            });
+        if follow {
+            let y =
+                (lead + heights[..n].iter().sum::<f32>() + (heights[n] - b.height()) * 0.5)
+                    .max(0.0);
+            if last.is_none() {
+                set_scroll_offset(ui, "lyrics-lines", vec2(0.0, y));
+                ui.ctx.request_repaint();
+            } else {
+                scroll_to(ui, "lyrics-lines", vec2(0.0, y));
+            }
+            ui.ctx.set(id.with("last"), n);
+            ui.ctx.set(manual, 0.0f64);
+        }
+        if synced && self.playback.playing {
+            ui.ctx
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if let Some(provider) = l
+            .provider_display_name
+            .as_deref()
+            .or(l.provider.as_deref())
+        {
+            let pa = rect(b.left(), a.max.y - 20.0, b.width(), 18.0);
+            centered(ui, pa, provider, 11.0, Weight::Medium, MUTED);
+        }
     }
 }

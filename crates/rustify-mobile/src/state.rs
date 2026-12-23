@@ -23,6 +23,7 @@ pub struct Nav {
     stacks: [Vec<usize>; 4],
     pub player: bool,
     pub queue: bool,
+    pub lyrics: bool,
 }
 
 impl Nav {
