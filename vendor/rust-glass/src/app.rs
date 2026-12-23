@@ -840,6 +840,12 @@ impl<A: App> Host<A> {
                     el.exit();
                 },
                 HostCommand::Hide => self.hide(el),
+                HostCommand::Background => {
+                    #[cfg(target_os = "android")]
+                    if let Some(app) = &self.android {
+                        crate::android::move_to_background(app);
+                    }
+                }
                 HostCommand::Show => {
                     self.reopen(el);
                     if let Some(l) = &self.live {

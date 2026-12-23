@@ -30,6 +30,14 @@ fn on_ui_thread(app: &AndroidApp, f: impl FnOnce(&mut Env, &JObject) -> jni::err
     }));
 }
 
+/// Puts the app behind the others, as the home button does. The activity stays.
+pub(crate) fn move_to_background(app: &AndroidApp) {
+    on_ui_thread(app, |env, activity| {
+        env.call_method(activity, jni_str!("moveTaskToBack"), jni_sig!("(Z)Z"), &[JValue::Bool(true)])?;
+        Ok(())
+    });
+}
+
 /// The space the system bars and the display cutout cover, read when asked to
 /// and kept for the frames in between.
 pub(crate) struct WindowInsets {

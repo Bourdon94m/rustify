@@ -272,7 +272,7 @@ fn android_main(app: rust_glass::AndroidApp) {
 }
 ```
 
-The library has to be a `cdylib` for a `NativeActivity`. Keep controls inside `ctx.safe_area()`, and handle `ctx.input.take_back()`: the back button no longer closes the app by itself. In the manifest, list the changes the activity handles in `android:configChanges` (at least `orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density`), as it cannot be created twice in a process, and set `android:enableOnBackInvokedCallback="false"` so the back button still arrives as a key.
+The library has to be a `cdylib` for a `NativeActivity`. Keep controls inside `ctx.safe_area()`, and handle `ctx.input.take_back()`: the back button no longer closes the app by itself. With nowhere left to go back to, call `ctx.move_to_background()`. In the manifest, list the changes the activity handles in `android:configChanges` (at least `orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density`), as it cannot be created twice in a process, and set `android:enableOnBackInvokedCallback="false"` so the back button still arrives as a key.
 
 Not there yet: the system clipboard (copy and paste stay inside the app), opening links, text input from the soft keyboard beyond plain key events, and screen readers.
 

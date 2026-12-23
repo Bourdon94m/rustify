@@ -232,6 +232,8 @@ pub enum HostCommand {
     Hide,
     /// Show the window and bring it to the front.
     Show,
+    /// Put the app behind the others. Android only.
+    Background,
 }
 
 /// Wakes the window from another thread, for example when a download
@@ -1460,6 +1462,13 @@ impl Context {
     /// Shows the window and brings it to the front.
     pub fn show_window(&mut self) {
         self.host_commands.push(HostCommand::Show);
+    }
+
+    /// On Android, puts the app behind the others, as the home button does;
+    /// the activity and the app stay as they are. Use it when the back button
+    /// is pressed with nowhere left to go. Does nothing on desktop.
+    pub fn move_to_background(&mut self) {
+        self.host_commands.push(HostCommand::Background);
     }
 
     /// Puts `text` on the clipboard.

@@ -86,10 +86,13 @@ impl Rustify {
         }
     }
 
-    /// At the first page there is nowhere left to go, and nothing happens.
+    /// At the first page there is nowhere left to go: a phone leaves the app
+    /// running behind, and the preview does nothing.
     fn back(&mut self, ctx: &mut Context) {
         if self.nav.back() {
             ctx.request_relayout();
+        } else {
+            ctx.move_to_background();
         }
     }
 }
