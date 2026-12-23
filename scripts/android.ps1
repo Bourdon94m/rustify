@@ -234,7 +234,7 @@ try {
     Invoke-Tool 'adb install' $adb @('-s', $device, 'install', '-r', $apk)
 
     Write-Host '== launching'
-    $started = & $adb -s $device shell am start -S -W -n "$AppId/android.app.NativeActivity"
+    $started = & $adb -s $device shell am start -S -W -n "$AppId/.MainActivity"
     $started | Write-Host
     # "Status: timeout" means no window in time; a crashing process can outlive the check below.
     if ($LASTEXITCODE -ne 0 -or "$started" -notmatch 'Status: ok') {

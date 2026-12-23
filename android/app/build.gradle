@@ -7,7 +7,7 @@ android {
     compileSdk = 36
     buildToolsVersion = '36.0.0'
     ndkVersion = '29.0.14206865'
-    // The app is a NativeActivity: there is no Java or Kotlin code to compile.
+    // Two small Java classes: the NativeActivity and the playback service. No Kotlin.
     enableKotlin = false
 
     defaultConfig {
