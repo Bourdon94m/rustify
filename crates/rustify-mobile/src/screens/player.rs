@@ -12,6 +12,79 @@ use crate::state::Repeat;
 /// Height of the glass card with the title, seek bar and transport.
 const CONTROLS: f32 = 222.0;
 
+/// Where the parts of the player go.
+struct Places {
+    header: Rect,
+    /// The square of the cover.
+    cover: Rect,
+    /// The list that takes its place.
+    queue: Rect,
+    controls: Rect,
+    queue_button: Rect,
+}
+
+impl Places {
+    /// Upright: header, cover, controls and the queue button, from top to bottom of `a`.
+    fn stacked(a: Rect) -> Self {
+        let header = sub(a, 12.0, 6.0, a.width() - 24.0, TOUCH);
+        let queue_button = Rect::from_center_size(
+            vec2(a.center().x, a.max.y - 8.0 - TOUCH * 0.5),
+            vec2(132.0, TOUCH),
+        );
+        let controls = rect(
+            a.min.x + 12.0,
+            queue_button.min.y - 12.0 - CONTROLS,
+            a.width() - 24.0,
+            CONTROLS,
+        );
+        let queue = Rect {
+            min: vec2(a.min.x, header.max.y + 14.0),
+            max: vec2(a.max.x, controls.min.y - 14.0),
+        };
+        let z = (queue.width() - 48.0).min(queue.height()).max(0.0).round();
+        let cover = Rect::from_center_size(queue.center(), Vec2::splat(z));
+        Self {
+            header,
+            cover,
+            queue,
+            controls,
+            queue_button,
+        }
+    }
+
+    /// On its side: the cover at the left, everything else in a column at the right. The queue
+    /// button joins the header, as there is no height for a line of its own.
+    fn beside(a: Rect) -> Self {
+        let z = (a.height() - 24.0).min(a.width() * 0.45).round();
+        let cover = rect(a.min.x + 16.0, (a.center().y - z * 0.5).round(), z, z);
+        let queue = Rect {
+            min: vec2(a.min.x, a.min.y + 8.0),
+            max: vec2(cover.max.x + 4.0, a.max.y),
+        };
+        let column = Rect {
+            min: vec2(cover.max.x + 20.0, a.min.y + 6.0),
+            max: vec2(a.max.x - 12.0, a.max.y - 8.0),
+        };
+        let queue_button = rect(column.max.x - 132.0, column.min.y, 132.0, TOUCH);
+        let header = sub(column, 0.0, 0.0, column.width() - 140.0, TOUCH);
+        let free = column.height() - TOUCH - CONTROLS;
+        let controls = sub(
+            column,
+            0.0,
+            TOUCH + (free * 0.5).max(4.0).round(),
+            column.width(),
+            CONTROLS,
+        );
+        Self {
+            header,
+            cover,
+            queue,
+            controls,
+            queue_button,
+        }
+    }
+}
+
 impl Rustify {
     /// `slide` goes from 0, below the screen, to 1, in place.
     pub(super) fn player_screen(&mut self, ctx: &mut Context, slide: f32) {
@@ -43,37 +116,25 @@ impl Rustify {
             min: full.min + vec2(self.insets.left, self.insets.top),
             max: full.max - vec2(self.insets.right, self.insets.bottom),
         };
-        let header = sub(a, 12.0, 6.0, a.width() - 24.0, TOUCH);
-        self.player_header(ui, header);
-        let queue_at = Rect::from_center_size(
-            vec2(a.center().x, a.max.y - 8.0 - TOUCH * 0.5),
-            vec2(132.0, TOUCH),
-        );
-        let controls = rect(
-            a.min.x + 12.0,
-            queue_at.min.y - 12.0 - CONTROLS,
-            a.width() - 24.0,
-            CONTROLS,
-        );
-        let above = Rect {
-            min: vec2(a.min.x, header.max.y + 14.0),
-            max: vec2(a.max.x, controls.min.y - 14.0),
-        };
-        if self.nav.queue {
-            self.queue(ui, above);
+        let places = if self.wide {
+            Places::beside(a)
         } else {
-            let z = (above.width() - 48.0).min(above.height()).max(0.0).round();
-            let art = Rect::from_center_size(above.center(), Vec2::splat(z));
+            Places::stacked(a)
+        };
+        self.player_header(ui, places.header);
+        if self.nav.queue {
+            self.queue(ui, places.queue);
+        } else {
             // The cover rests a little smaller while nothing plays.
             let rest = ui
                 .ctx
                 .animate_bool(id.with("rest"), !self.playback.playing, Tuning::SMOOTH);
-            let art = art.shrink(10.0 * rest);
+            let art = places.cover.shrink(10.0 * rest);
             ui.painter().shadow(art, 22.0, 34.0, Color::black(0.5));
             self.art.paint(ui, art, album, 22.0);
         }
-        self.controls(ui, controls, t);
-        self.queue_button(ui, queue_at);
+        self.controls(ui, places.controls, t);
+        self.queue_button(ui, places.queue_button);
     }
 
     fn player_header(&mut self, ui: &mut Ui, a: Rect) {

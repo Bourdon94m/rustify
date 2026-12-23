@@ -42,6 +42,7 @@ impl Rustify {
             self.nav.player as u8 as f32,
             Tuning::SMOOTH,
         );
+        self.wide = ctx.screen.width() > ctx.screen.height();
         // Pages hidden behind the whole player are not worth drawing.
         if slide < 0.999 || !self.nav.player {
             self.pages(ctx);
@@ -67,7 +68,9 @@ impl Rustify {
         let (top, bottom) = (self.insets.top, self.clearance());
         region(ctx, ("page", tab as u8, page), area, |ui| {
             // How far a detail page has scrolled its cover and name out of sight, from 0 to 1.
-            let gone = ((scroll_position(ui, "scroll").y - 230.0) / 60.0).clamp(0.0, 1.0);
+            // On its side the name starts near the top, beside the cover.
+            let from = if self.wide { 20.0 } else { 230.0 };
+            let gone = ((scroll_position(ui, "scroll").y - from) / 60.0).clamp(0.0, 1.0);
             ScrollArea::new()
                 .insets(top, bottom)
                 .fade(top + 14.0, 110.0)

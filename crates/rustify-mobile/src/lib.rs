@@ -39,6 +39,8 @@ pub struct Rustify {
     /// What is typed into the search field.
     pub query: String,
     pub insets: Insets,
+    /// The screen is wider than it is tall, as a phone on its side.
+    wide: bool,
     /// The choice on Home, and the one in the library.
     facet: usize,
     filter: usize,
@@ -70,6 +72,7 @@ impl Rustify {
             playback,
             query: String::new(),
             insets: Insets::PREVIEW,
+            wide: false,
             facet: 0,
             filter: 0,
             seek: None,
@@ -136,7 +139,7 @@ pub fn options() -> Options {
     Options {
         title: "Rustify mobile preview".into(),
         size: (412.0, 915.0),
-        min_size: (320.0, 560.0),
+        min_size: (320.0, 360.0),
         ..Default::default()
     }
 }
