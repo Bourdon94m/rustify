@@ -71,6 +71,11 @@ pub use theme::{Surface, Theme};
 pub use ui::{Ui, Widget};
 /// The windowing library rust-glass runs on, for [`App::window_created`].
 pub use winit;
+#[cfg(target_os = "android")]
+pub use app::run_android;
+/// What `android_main` receives and [`run_android`] takes.
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
 
 /// Everything an app usually needs: `use rust_glass::prelude::*;`
 pub mod prelude {

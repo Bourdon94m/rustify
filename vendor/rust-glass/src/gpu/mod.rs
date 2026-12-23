@@ -63,6 +63,10 @@ impl Gpu {
         if cfg!(not(debug_assertions)) {
             desc.flags = wgpu::InstanceFlags::empty();
         }
+        // The Vulkan of the emulator does not claim conformance.
+        if cfg!(target_os = "android") {
+            desc.flags |= wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+        }
         wgpu::Instance::new(desc.with_env())
     }
 
@@ -102,12 +106,18 @@ impl Gpu {
         }))
         .map_err(|e| format!("no graphics adapter: {e}"))?;
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        // Many phone GPUs fall short of the desktop defaults somewhere. Asking
+        // for what the adapter has cannot fail.
+        let limits = if cfg!(target_os = "android") {
+            adapter.limits()
+        } else {
+            wgpu::Limits::default().using_resolution(adapter.limits())
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rust-glass"),
             required_features: features,
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            // The preset for low usage grows its blocks to 64 MB, of which a third stayed empty.
-            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(16 << 20) },
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
