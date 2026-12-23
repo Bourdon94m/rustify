@@ -51,6 +51,7 @@ pub mod material;
 pub mod paint;
 pub mod text;
 pub mod theme;
+mod touch;
 pub mod ui;
 pub mod widgets;
 
@@ -62,7 +63,7 @@ pub mod guide {}
 pub use app::{App, FrameInfo, FrameStats, FrameTimes, Options, Quality, WindowIcon, run};
 pub use color::Color;
 pub use context::{Context, Id, Order, Response, Sense, Waker};
-pub use geometry::{Rect, Vec2, rect, vec2};
+pub use geometry::{Insets, Rect, Vec2, rect, vec2};
 pub use icon::Icon;
 pub use material::{Corner, Glass, GlassShape, Material};
 pub use paint::{ImageId, Painter};
