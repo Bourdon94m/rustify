@@ -2,6 +2,7 @@
 //! [`crate::deck`] makes a real file heard, and moves made-up music on by the clock.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::library::Library;
@@ -79,7 +80,7 @@ pub struct Playback {
     /// Track numbers in the order they play.
     pub queue: Vec<usize>,
     /// The same tracks in the order of their collection.
-    source: Vec<usize>,
+    pub(crate) source: Vec<usize>,
     pub index: usize,
     /// Seconds into the current track.
     pub position: f32,
@@ -89,6 +90,8 @@ pub struct Playback {
     /// The collection the queue came from.
     pub context: usize,
     pub liked: BTreeSet<usize>,
+    /// Liked files that are not in the library at the moment.
+    pub(crate) absent: BTreeSet<PathBuf>,
     /// Collections played, newest first.
     pub recent: Vec<usize>,
     /// The position was set by the listener or by the queue, so that the sound has to follow.
@@ -109,6 +112,7 @@ impl Playback {
             repeat: Repeat::Off,
             context: 0,
             liked: BTreeSet::new(),
+            absent: BTreeSet::new(),
             recent: Vec::new(),
             moved: false,
             seed: 0,
@@ -138,7 +142,24 @@ impl Playback {
         let current = self.current().and_then(track);
         self.queue = self.queue.iter().filter_map(|&t| track(t)).collect();
         self.source = self.source.iter().filter_map(|&t| track(t)).collect();
-        self.liked = self.liked.iter().filter_map(|&t| track(t)).collect();
+        // A like outlives its file going away for a while.
+        let mut likes = std::mem::take(&mut self.absent);
+        likes.extend(
+            self.liked
+                .iter()
+                .filter_map(|&t| old.tracks.get(t)?.path.clone()),
+        );
+        self.liked.clear();
+        for path in likes {
+            match paths.get(&path) {
+                Some(&t) => {
+                    self.liked.insert(t);
+                }
+                None => {
+                    self.absent.insert(path);
+                }
+            }
+        }
         self.recent = self.recent.iter().filter_map(|&n| collection(n)).collect();
         self.context = collection(self.context).unwrap_or(0);
         if let Some(at) = current.and_then(|c| self.queue.iter().position(|&t| t == c)) {
@@ -154,6 +175,21 @@ impl Playback {
             nav.queue = false;
         }
         nav.remap(collection);
+    }
+
+    /// Takes up a queue of an earlier run, paused.
+    pub(crate) fn restore(
+        &mut self,
+        queue: Vec<usize>,
+        source: Vec<usize>,
+        index: usize,
+        position: f32,
+    ) {
+        self.queue = queue;
+        self.source = source;
+        self.index = index;
+        self.playing = false;
+        self.set_position(position);
     }
 
     pub fn current(&self) -> Option<usize> {

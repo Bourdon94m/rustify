@@ -1,5 +1,7 @@
 //! Covers drawn by code, and the blurred wallpaper each one casts behind the pages.
 
+use std::path::Path;
+
 use rust_glass::prelude::*;
 
 use crate::library::{Kind, Library, UNKNOWN_ALBUM};
@@ -234,6 +236,21 @@ pub struct Pictures {
 /// that name no album only share a list, so each of them wears its own cover. Slow with files:
 /// not for the thread that draws.
 pub fn pictures(library: &Library) -> Pictures {
+    worn(library, embedded)
+}
+
+/// The pictures without reading any file, for a window that opens on a library already read.
+pub fn drawn(library: &Library) -> Pictures {
+    worn(library, |_| None)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// The cover of one file as RGBA, `COVER` pixels square, drawn if it has none. Slow.
+pub fn artwork(path: &Path, album: usize) -> Vec<u8> {
+    picture(&embedded(path).unwrap_or_else(|| cover(album, false))).cover
+}
+
+fn worn(library: &Library, embedded: fn(&Path) -> Option<Vec<Rgb>>) -> Pictures {
     let file = |t: usize| library.tracks[t].path.as_deref();
     let mut tracks: Vec<usize> = library.tracks.iter().map(|t| t.album).collect();
     let mut own = Vec::new();

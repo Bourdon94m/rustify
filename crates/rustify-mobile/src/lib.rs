@@ -12,7 +12,11 @@ pub mod library;
 #[cfg(target_os = "android")]
 mod platform;
 mod sample;
+mod saved;
 mod screens;
+#[cfg(target_os = "android")]
+mod service;
+pub mod session;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -72,6 +76,10 @@ pub struct Rustify {
     unsaid: bool,
     /// Since when it is on the screen.
     said: Option<f64>,
+    /// Another app has the sound for a while.
+    interrupted: bool,
+    /// What is kept between runs. `None` keeps nothing.
+    keeper: Option<session::Keeper>,
 }
 
 impl Default for Rustify {
@@ -98,6 +106,8 @@ impl Rustify {
             notice: None,
             unsaid: false,
             said: None,
+            interrupted: false,
+            keeper: None,
         }
     }
 
@@ -132,7 +142,21 @@ impl Rustify {
         self.deck.is_open()
     }
 
-    fn sync_sound(&mut self) {
+    /// Lets go of what belonged to a window that is gone, before another is set up.
+    pub fn window_opened(&mut self) {
+        self.art = art::Art::default();
+        self.clock = None;
+        self.said = None;
+        self.seek = None;
+        if let Some(device) = &mut self.device {
+            device.reopen();
+        }
+    }
+
+    /// Brings the sound and the state in line, as [`deck::Deck::sync`] does.
+    pub fn sync_sound(&mut self) {
+        // Playing again, by whatever means, ends an interruption.
+        self.interrupted &= !self.playback.playing;
         if let Some(trouble) = self.deck.sync(&mut self.playback) {
             self.notice = Some(trouble);
             self.unsaid = true;
@@ -143,14 +167,16 @@ impl Rustify {
         let before = self.clock.replace(ctx.time).unwrap_or(ctx.time);
         if let Some(device) = &mut self.device {
             device.watch(ctx.time, ctx.input.focused);
-            if let Some(new) = device.scanned() {
+            let new = device.scanned();
+            if device.waiting() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            if let Some(new) = new {
                 self.art.load(ctx, new.library.liked(), new.pictures);
                 self.playback
                     .set_library(Arc::new(new.library), &mut self.nav);
+                self.restore_queue();
                 ctx.request_relayout();
-            }
-            if device.waiting() {
-                ctx.request_repaint_after(Duration::from_millis(100));
             }
         } else {
             self.playback.tick((ctx.time - before) as f32);
@@ -181,7 +207,7 @@ impl App for Rustify {
         ctx.theme.regular.blur = 21.0;
         ctx.theme.glass_tint = 0.22;
         let library = &self.playback.library;
-        self.art.load(ctx, library.liked(), art::pictures(library));
+        self.art.load(ctx, library.liked(), art::drawn(library));
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
@@ -216,8 +242,8 @@ impl App for Rustify {
         Some(Duration::from_nanos(16_666_667))
     }
 
-    // With the window gone there are no frames, but the next song still has to start. This is
-    // for as long as the system lets the process run.
+    // With the window gone there are no frames, but the next song still has to start. On
+    // Android a thread of its own does this, see `service`.
     fn minimized_interval(&self) -> Option<Duration> {
         (self.device.is_some() && self.playback.playing).then_some(Duration::from_millis(200))
     }
@@ -240,13 +266,5 @@ pub fn options() -> Options {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rust_glass::AndroidApp) {
-    let shared = platform::shared_storage(&app).unwrap_or_else(|| "/sdcard".into());
-    let ui = Rustify::with_folder(
-        shared.join("Music/Rustify"),
-        "Music/Rustify".into(),
-        Some(Box::new(platform::Phone(app.clone()))),
-    );
-    if let Err(e) = rust_glass::run_android(app, options(), ui) {
-        eprintln!("rustify: {e}");
-    }
+    service::run(app);
 }

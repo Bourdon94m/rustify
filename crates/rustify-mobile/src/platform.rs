@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use jni::objects::{JObject, JObjectArray, JString, JValue};
+use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::refs::Global;
 use jni::{Env, JavaVM, jni_sig, jni_str};
 use rust_glass::AndroidApp;
@@ -50,6 +50,26 @@ pub(crate) fn shared_storage(app: &AndroidApp) -> Option<PathBuf> {
         let path = env.cast_local::<JString>(path)?;
         Ok(PathBuf::from(path.try_to_string(env)?))
     })
+}
+
+/// The class of the service, looked up where the class loader of the app is in reach: on the
+/// `android_main` thread.
+pub(crate) fn service_class(app: &AndroidApp) -> Option<Global<JClass<'static>>> {
+    with_activity(app, |env, _| {
+        let class = env.load_class(jni_str!(
+            "io.github.bourdon94m.rustify.mobile.PlayerService"
+        ))?;
+        env.new_global_ref(class)
+    })
+}
+
+/// Whether the activity of `app` is being destroyed or already was.
+pub(crate) fn is_destroyed(app: &AndroidApp) -> bool {
+    with_activity(app, |env, activity| {
+        env.call_method(activity, jni_str!("isDestroyed"), jni_sig!("()Z"), &[])?
+            .z()
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) struct Phone(pub AndroidApp);

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustify_audio::{EqShared, Player, StreamDecoder};
 
@@ -28,7 +28,18 @@ pub struct Deck {
     eq: Arc<EqShared>,
     /// Songs in a row that could not be played.
     failures: usize,
+    /// Another app wants the music quieter for a moment.
+    pub duck: bool,
+    /// The output went away: no new stream before this time.
+    moving: Option<Instant>,
 }
+
+/// Android says that headphones are gone about when their stream dies. This long is left for
+/// it to say so before the song goes on wherever the sound goes now.
+const SETTLE: Duration = Duration::from_millis(700);
+
+/// How loud the music stays while another app speaks.
+const DUCKED: f32 = 0.25;
 
 /// Opens `path` at `seconds`. The player comes paused, so that one that is no longer wanted
 /// is never heard.
@@ -54,6 +65,19 @@ impl Deck {
     /// Whether an audio stream exists or is being made.
     pub fn is_open(&self) -> bool {
         self.slot.is_some()
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Whether a file is being opened, so that the next look should be soon.
+    pub fn is_opening(&self) -> bool {
+        self.moving.is_some()
+            || matches!(
+                self.slot,
+                Some(Slot {
+                    state: State::Opening(_),
+                    ..
+                })
+            )
     }
 
     /// Fades out and closes the stream, away from the thread that draws.
@@ -95,10 +119,14 @@ impl Deck {
                 }
                 self.release();
                 self.failures = 0;
+                self.moving = None;
                 return trouble;
             }
             let failed = match self.slot.as_mut().map(|s| &mut s.state) {
                 None => {
+                    if self.moving.is_some_and(|at| Instant::now() < at) {
+                        return trouble;
+                    }
                     self.start(path, playback.position);
                     return trouble;
                 }
@@ -109,7 +137,9 @@ impl Deck {
                 Some(State::Opening(receive)) => match receive.try_recv() {
                     Err(TryRecvError::Empty) => return trouble,
                     Ok(Ok(player)) => {
+                        player.set_volume(if self.duck { DUCKED } else { 1.0 });
                         player.resume();
+                        self.moving = None;
                         self.failures = 0;
                         self.slot = Some(Slot {
                             path: path.clone(),
@@ -127,11 +157,12 @@ impl Deck {
                             Err(e) => e,
                         }
                     } else if player.is_lost() {
-                        // Headphones out, or in: the song waits rather than play on the speaker.
+                        // Headphones out, or in: the song moves to the new output. If they were
+                        // pulled, Android says so and the pause comes before that.
                         playback.position = player.position_ms() as f32 / 1000.0;
-                        playback.pause();
                         self.slot = None;
-                        return Some("The audio output changed. Playback is paused.".into());
+                        self.moving = Some(Instant::now() + SETTLE);
+                        return trouble;
                     } else if player.is_finished() {
                         match player.stream_error() {
                             Some(e) => e,
@@ -141,6 +172,7 @@ impl Deck {
                             }
                         }
                     } else {
+                        player.set_volume(if self.duck { DUCKED } else { 1.0 });
                         let at = player.position_ms() as f32 / 1000.0;
                         playback.position = if track.seconds > 0.0 {
                             at.min(track.seconds)
@@ -152,6 +184,12 @@ impl Deck {
                 }
             };
             eprintln!("rustify: {}: {failed}", path.display());
+            if self.moving.take().is_some() {
+                // Not the song's fault: there is nowhere to play it.
+                self.release();
+                playback.pause();
+                return Some("The audio output is not available. Playback is paused.".into());
+            }
             trouble = Some(format!("Can't play \u{201c}{}\u{201d}", track.title));
             self.release();
             self.failures += 1;

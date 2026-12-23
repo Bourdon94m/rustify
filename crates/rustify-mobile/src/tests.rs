@@ -1,16 +1,17 @@
 //! Real files, made here and played into a silent output that keeps time.
 
-use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::Rustify;
 use crate::art;
 use crate::deck::Deck;
 use crate::device::{Access, Device, Gate};
 use crate::library::{self, Library};
+use crate::saved::{self, Saved};
+use crate::session::{Command, Status};
 use crate::state::{Nav, Playback, Repeat, Tab};
 
 /// A folder of its own, removed afterwards.
@@ -379,11 +380,11 @@ fn a_list_of_broken_files_stops() {
     }
 }
 
-struct Fake(Rc<Cell<bool>>);
+struct Fake(Arc<AtomicBool>);
 
 impl Access for Fake {
     fn granted(&self) -> bool {
-        self.0.get()
+        self.0.load(Ordering::Relaxed)
     }
     fn request(&self) {}
     fn open_settings(&self) {}
@@ -404,7 +405,7 @@ fn scan(device: &mut Device) -> Option<usize> {
 #[test]
 fn the_folder_is_read_once_allowed_and_again_on_return() {
     let folder = Folder::new();
-    let allowed = Rc::new(Cell::new(false));
+    let allowed = Arc::new(AtomicBool::new(false));
     let mut d = Device::new(
         folder.0.clone(),
         "Music".into(),
@@ -420,7 +421,7 @@ fn the_folder_is_read_once_allowed_and_again_on_return() {
     assert_eq!(d.gate(&none), Gate::Refused);
     // Allowed in the settings.
     d.watch(6.0, false);
-    allowed.set(true);
+    allowed.store(true, Ordering::Relaxed);
     d.watch(7.0, true);
     assert_eq!(d.gate(&none), Gate::Scanning);
     assert_eq!(scan(&mut d), Some(0));
@@ -441,7 +442,7 @@ fn a_question_that_is_not_shown_counts_as_refused() {
     let mut d = Device::new(
         PathBuf::new(),
         String::new(),
-        Some(Box::new(Fake(Rc::default()))),
+        Some(Box::new(Fake(Arc::default()))),
     );
     d.watch(0.0, true);
     d.request(1.0);
@@ -449,4 +450,243 @@ fn a_question_that_is_not_shown_counts_as_refused() {
     assert_eq!(d.gate(&Library::default()), Gate::Ask);
     d.watch(2.5, true);
     assert_eq!(d.gate(&Library::default()), Gate::Refused);
+}
+
+/// The app with made-up music and a song playing.
+fn playing_app() -> Rustify {
+    let mut app = Rustify::new();
+    app.command(Command::Play);
+    app
+}
+
+fn playing(app: &Rustify) -> bool {
+    app.playback.playing
+}
+
+#[test]
+fn a_call_pauses_and_gives_the_music_back() {
+    let mut app = playing_app();
+    app.command(Command::FocusLossTransient);
+    assert!(!playing(&app));
+    // Told twice, as when a ring becomes a call.
+    app.command(Command::FocusLossTransient);
+    app.command(Command::FocusGain);
+    assert!(playing(&app));
+}
+
+#[test]
+fn what_the_listener_paused_stays_paused() {
+    let mut app = playing_app();
+    app.command(Command::Pause);
+    app.command(Command::FocusLossTransient);
+    app.command(Command::FocusGain);
+    assert!(!playing(&app));
+    // Also a pause during the interruption, from a headset.
+    app.command(Command::Play);
+    app.command(Command::FocusLossTransient);
+    app.command(Command::Pause);
+    app.command(Command::FocusGain);
+    assert!(!playing(&app));
+}
+
+#[test]
+fn a_loss_for_good_pulled_headphones_and_a_refusal_do_not_resume() {
+    for command in [Command::FocusLoss, Command::Noisy, Command::FocusDenied] {
+        let mut app = playing_app();
+        app.command(Command::FocusLossTransient);
+        app.command(command);
+        app.command(Command::FocusGain);
+        assert!(!playing(&app), "{command:?}");
+    }
+}
+
+#[test]
+fn a_skip_during_an_interruption_does_not_end_it() {
+    let mut app = playing_app();
+    app.command(Command::FocusLossTransient);
+    app.command(Command::Next);
+    assert!(!playing(&app));
+    assert!(app.interrupted);
+    app.command(Command::FocusGain);
+    assert!(playing(&app));
+}
+
+#[test]
+fn ducking_keeps_playing_and_ends_with_the_focus() {
+    let mut app = playing_app();
+    app.command(Command::FocusDuck);
+    assert!(playing(&app) && app.deck.duck);
+    app.command(Command::FocusGain);
+    assert!(playing(&app) && !app.deck.duck);
+}
+
+#[test]
+fn the_buttons_move_through_the_queue() {
+    let mut app = playing_app();
+    let start = app.playback.index;
+    app.command(Command::Next);
+    assert_eq!(app.playback.index, start + 1);
+    app.command(Command::Previous);
+    assert_eq!(app.playback.index, start);
+    app.command(Command::Toggle);
+    assert!(!playing(&app));
+    app.command(Command::Toggle);
+    assert!(playing(&app));
+    app.command(Command::Seek(20_000));
+    assert!((app.playback.position - 20.0).abs() < 0.01);
+    app.command(Command::Stop);
+    assert!(!playing(&app));
+    assert_eq!(Command::from_code(5, -3), Some(Command::Seek(0)));
+    assert_eq!(Command::from_code(99, 0), None);
+}
+
+#[test]
+fn only_news_is_told_outside() {
+    let status = Status {
+        track: Some("a".into()),
+        playing: true,
+        position_ms: 10_000,
+        ..Status::default()
+    };
+    let later = |position_ms| Status {
+        position_ms,
+        ..status.clone()
+    };
+    let second = Duration::from_secs(1);
+    assert!(!status.differs(&later(11_100), second));
+    // A seek, and a song that began again.
+    assert!(status.differs(&later(30_000), second));
+    assert!(status.differs(&later(0), second));
+    let paused = Status {
+        playing: false,
+        ..later(11_000)
+    };
+    assert!(status.differs(&paused, second));
+    assert!(!paused.differs(&paused.clone(), Duration::from_secs(600)));
+}
+
+/// An app on `folder`, as after a start: the state file is read, then the music.
+fn started(folder: &Folder, file: &std::path::Path) -> Rustify {
+    let mut app = Rustify::with_folder(folder.0.clone(), "Music".into(), None);
+    app.remember_in(file);
+    read_music(&mut app, folder.library());
+    app
+}
+
+fn read_music(app: &mut Rustify, library: Arc<Library>) {
+    app.playback.set_library(library, &mut app.nav);
+    app.restore_queue();
+}
+
+fn save(app: &mut Rustify, now: Instant) -> bool {
+    let Some((file, text)) = app.save_due(now) else {
+        return false;
+    };
+    saved::write(&file, &text).unwrap();
+    true
+}
+
+#[test]
+fn the_queue_the_place_and_the_likes_come_back_paused() {
+    let folder = Folder::new();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        folder.put(name, &wav(30_000));
+    }
+    let private = Folder::new();
+    let file = private.0.join("state.txt");
+    let mut app = started(&folder, &file);
+    app.playback.shuffle = true;
+    app.playback.repeat = Repeat::All;
+    app.playback.play(0, 1);
+    app.playback.next();
+    app.playback.position = 12.5;
+    app.playback.toggle_like(app.playback.queue[0]);
+    let before = Saved::of(&app.playback);
+    assert!(save(&mut app, Instant::now()));
+
+    let again = started(&folder, &file);
+    assert_eq!(Saved::of(&again.playback), before);
+    assert!(!again.playback.playing);
+    assert_eq!(again.playback.position, 12.5);
+}
+
+#[test]
+fn a_like_outlives_its_file_being_away() {
+    let folder = Folder::new();
+    folder.put("a.wav", &wav(100));
+    folder.put("b.wav", &wav(100));
+    let private = Folder::new();
+    let file = private.0.join("state.txt");
+    let mut app = started(&folder, &file);
+    app.playback.toggle_like(1);
+    let both = app.playback.library.clone();
+    std::fs::remove_file(folder.0.join("b.wav")).unwrap();
+    read_music(&mut app, folder.library());
+    assert!(app.playback.liked.is_empty());
+    assert!(save(&mut app, Instant::now()));
+
+    let mut again = started(&folder, &file);
+    assert!(again.playback.liked.is_empty());
+    read_music(&mut again, both);
+    assert_eq!(
+        again.playback.liked.iter().copied().collect::<Vec<_>>(),
+        [1]
+    );
+}
+
+#[test]
+fn the_file_is_not_written_on_every_look() {
+    let folder = Folder::new();
+    folder.put("a.wav", &wav(30_000));
+    let private = Folder::new();
+    let mut app = started(&folder, &private.0.join("state.txt"));
+    app.playback.play(0, 0);
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    assert!(save(&mut app, at(0)));
+    assert!(!save(&mut app, at(1)));
+    app.playback.position = 3.0;
+    assert!(!save(&mut app, at(3)));
+    app.playback.position = 11.0;
+    assert!(save(&mut app, at(11)));
+    app.playback.position = 12.0;
+    app.playback.pause();
+    assert!(save(&mut app, at(12)));
+    assert!(!save(&mut app, at(100)));
+}
+
+#[test]
+fn nothing_is_written_before_the_music_was_read() {
+    let private = Folder::new();
+    let file = private.0.join("state.txt");
+    let mut app = Rustify::with_folder(private.0.clone(), "Music".into(), None);
+    app.remember_in(&file);
+    assert!(app.save_due(Instant::now()).is_none());
+}
+
+#[test]
+fn a_damaged_state_file_is_as_none() {
+    let folder = Folder::new();
+    folder.put("a.wav", &wav(100));
+    let private = Folder::new();
+    let file = private.0.join("state.txt");
+    let mut app = started(&folder, &file);
+    app.playback.play(0, 0);
+    let whole = Saved::of(&app.playback).encode();
+    assert_eq!(Saved::decode(&whole), Some(Saved::of(&app.playback)));
+    for damaged in [
+        &whole[..whole.len() / 2],
+        "",
+        "end\n",
+        "rustify 9\nend\n",
+        "rustify 1\nindex\tx\nend\n",
+        "rustify 1\nqueue\nend\n",
+        "\u{0}\u{1}garbage",
+    ] {
+        assert_eq!(Saved::decode(damaged), None, "{damaged:?}");
+        std::fs::write(&file, damaged).unwrap();
+        assert!(started(&folder, &file).playback.current().is_none());
+    }
+    std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+    assert!(started(&folder, &file).playback.current().is_none());
 }

@@ -7,7 +7,7 @@ use crate::art::{self, Pictures};
 use crate::library::{self, FileStamp, Library};
 
 /// What a phone asks before files can be read. A computer asks nothing.
-pub trait Access {
+pub trait Access: Send {
     fn granted(&self) -> bool;
     /// Shows the system's question, if it still has one to show. The answer is read with
     /// [`Access::granted`] once the app is in front again.
@@ -84,6 +84,19 @@ impl Device {
                 self.refused = true;
             }
         }
+    }
+
+    /// A new window: its clock starts again, and it needs the pictures of the files.
+    pub fn reopen(&mut self) {
+        self.front = false;
+        self.asked = None;
+        self.files = None;
+        self.scan = None;
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_access(&mut self, access: Box<dyn Access>) {
+        self.access = Some(access);
     }
 
     pub fn request(&mut self, time: f64) {
