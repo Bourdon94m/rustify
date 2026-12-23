@@ -209,6 +209,13 @@ impl App for Rustify {
         }
     }
 
+    // On a Xiaomi 13T Pro (Mali, 120 Hz) a frame handed over while the GPU still draws the one
+    // before now and then holds everything up for 130 ms. At 60 a second they do not meet.
+    #[cfg(target_os = "android")]
+    fn frame_limit(&self) -> Option<Duration> {
+        Some(Duration::from_nanos(16_666_667))
+    }
+
     // With the window gone there are no frames, but the next song still has to start. This is
     // for as long as the system lets the process run.
     fn minimized_interval(&self) -> Option<Duration> {
