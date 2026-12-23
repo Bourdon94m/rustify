@@ -1,0 +1,396 @@
+//! The player over the whole screen: cover or queue above, the controls on glass below.
+
+use rust_glass::context::Order;
+use rust_glass::prelude::*;
+
+use super::{name, nothing};
+use crate::Rustify;
+use crate::kit::*;
+use crate::sample::TRACKS;
+use crate::state::Repeat;
+
+/// Height of the glass card with the title, seek bar and transport.
+const CONTROLS: f32 = 222.0;
+
+impl Rustify {
+    /// `slide` goes from 0, below the screen, to 1, in place.
+    pub(super) fn player_screen(&mut self, ctx: &mut Context, slide: f32) {
+        let Some(t) = self.playback.current() else {
+            self.nav.player = false;
+            return;
+        };
+        let album = TRACKS[t].album;
+        let screen = ctx.screen;
+        let full = screen.translate(vec2(0.0, (screen.height() * (1.0 - slide)).round()));
+        let id = Id::new("player");
+        let layer = ctx.layer(id, Order::Modal);
+        // Nothing below may be touched through the player.
+        ctx.interact(
+            id.with("block"),
+            full,
+            Rect::EVERYTHING,
+            layer,
+            Sense::Hover,
+        );
+        let mut ui = Ui::new(ctx, layer, id, full);
+        let ui = &mut ui;
+        ui.spacing = 0.0;
+        ui.painter()
+            .fill(full.expand2(vec2(2.0, 0.0)), 0.0, Color::hex(0x100e1c));
+        self.art.paint_wall(&mut ui.painter(), full, album, 1.0);
+
+        let a = Rect {
+            min: full.min + vec2(self.insets.left, self.insets.top),
+            max: full.max - vec2(self.insets.right, self.insets.bottom),
+        };
+        let header = sub(a, 12.0, 6.0, a.width() - 24.0, TOUCH);
+        self.player_header(ui, header);
+        let queue_at = Rect::from_center_size(
+            vec2(a.center().x, a.max.y - 8.0 - TOUCH * 0.5),
+            vec2(132.0, TOUCH),
+        );
+        let controls = rect(
+            a.min.x + 12.0,
+            queue_at.min.y - 12.0 - CONTROLS,
+            a.width() - 24.0,
+            CONTROLS,
+        );
+        let above = Rect {
+            min: vec2(a.min.x, header.max.y + 14.0),
+            max: vec2(a.max.x, controls.min.y - 14.0),
+        };
+        if self.nav.queue {
+            self.queue(ui, above);
+        } else {
+            let z = (above.width() - 48.0).min(above.height()).max(0.0).round();
+            let art = Rect::from_center_size(above.center(), Vec2::splat(z));
+            // The cover rests a little smaller while nothing plays.
+            let rest = ui
+                .ctx
+                .animate_bool(id.with("rest"), !self.playback.playing, Tuning::SMOOTH);
+            let art = art.shrink(10.0 * rest);
+            ui.painter().shadow(art, 22.0, 34.0, Color::black(0.5));
+            self.art.paint(ui, art, album, 22.0);
+        }
+        self.controls(ui, controls, t);
+        self.queue_button(ui, queue_at);
+    }
+
+    fn player_header(&mut self, ui: &mut Ui, a: Rect) {
+        let close = sub(a, 0.0, 0.0, TOUCH, TOUCH);
+        let material = ui.ctx.theme.regular;
+        ui.glass(
+            ui.make_id("close glass"),
+            close,
+            Corner::Capsule,
+            material,
+            false,
+        );
+        if icon_button(
+            ui,
+            "close",
+            close,
+            Icon::ChevronDown,
+            24.0,
+            WHITE,
+            "Close player",
+        ) {
+            self.nav.player = false;
+            self.nav.queue = false;
+            ui.ctx.request_relayout();
+        }
+        let middle = sub(a, 56.0, 0.0, a.width() - 112.0, a.height());
+        centered(
+            ui,
+            sub(middle, 0.0, 3.0, middle.width(), 16.0),
+            "PLAYING FROM",
+            11.0,
+            Weight::Semibold,
+            MUTED,
+        );
+        centered(
+            ui,
+            sub(middle, 0.0, 21.0, middle.width(), 20.0),
+            name(self.playback.context),
+            14.5,
+            Weight::Semibold,
+            WHITE,
+        );
+    }
+
+    fn controls(&mut self, ui: &mut Ui, card: Rect, t: usize) {
+        let track = &TRACKS[t];
+        let material = ui.ctx.theme.thick;
+        ui.glass(ui.make_id("controls glass"), card, 30.0, material, false);
+        let a = card.shrink2(vec2(18.0, 0.0));
+        let w = a.width();
+
+        text(
+            ui,
+            sub(a, 0.0, 16.0, w - 52.0, 29.0),
+            track.title,
+            22.0,
+            Weight::Bold,
+            WHITE,
+        );
+        text(
+            ui,
+            sub(a, 0.0, 47.0, w - 52.0, 21.0),
+            track.artist,
+            15.0,
+            Weight::Regular,
+            MUTED,
+        );
+        let liked = self.playback.liked.contains(&t);
+        let (color, label) = if liked {
+            (PINK, "Unlike")
+        } else {
+            (MUTED, "Like")
+        };
+        if icon_button(
+            ui,
+            "like",
+            sub(a, w - 35.0, 20.0, TOUCH, TOUCH),
+            Icon::Heart,
+            27.0,
+            color,
+            label,
+        ) {
+            self.playback.toggle_like(t);
+            ui.ctx.request_relayout();
+        }
+
+        self.seek_bar(ui, sub(a, 0.0, 72.0, w, TOUCH));
+        let shown = self
+            .seek
+            .map_or(self.playback.position, |f| f * self.playback.duration());
+        text(
+            ui,
+            sub(a, 0.0, 111.0, 60.0, 18.0),
+            &clock(shown),
+            12.0,
+            Weight::Medium,
+            MUTED,
+        );
+        let left = format!("-{}", clock(self.playback.duration() - shown.floor()));
+        let width = ui.ctx.measure(&left, 12.0, Weight::Medium).x;
+        text(
+            ui,
+            sub(a, w - width - 0.5, 111.0, width + 1.0, 18.0),
+            &left,
+            12.0,
+            Weight::Medium,
+            MUTED,
+        );
+
+        let y = card.min.y + 172.0;
+        let at = |x: f32, z: f32| Rect::from_center_size(vec2(a.min.x + x, y), Vec2::splat(z));
+        let near = (w * 0.23).max(68.0);
+        let mut acted = true;
+        if mode_button(
+            ui,
+            "shuffle",
+            at(13.0, TOUCH),
+            Icon::Shuffle,
+            self.playback.shuffle,
+            "Shuffle",
+        ) {
+            let on = !self.playback.shuffle;
+            self.playback.set_shuffle(on);
+        } else if icon_button(
+            ui,
+            "previous",
+            at(w * 0.5 - near, 52.0),
+            Icon::Backward,
+            30.0,
+            WHITE,
+            "Previous",
+        ) {
+            self.playback.previous();
+        } else if play_button(ui, "play", at(w * 0.5, 72.0), self.playback.playing) {
+            self.playback.toggle();
+        } else if icon_button(
+            ui,
+            "next",
+            at(w * 0.5 + near, 52.0),
+            Icon::Forward,
+            30.0,
+            WHITE,
+            "Next",
+        ) {
+            self.playback.next();
+        } else {
+            let (icon, label) = match self.playback.repeat {
+                Repeat::Off => (Icon::Repeat, "Repeat is off"),
+                Repeat::All => (Icon::Repeat, "Repeating all"),
+                Repeat::One => (Icon::RepeatOne, "Repeating this song"),
+            };
+            acted = mode_button(
+                ui,
+                "repeat",
+                at(w - 13.0, TOUCH),
+                icon,
+                self.playback.repeat != Repeat::Off,
+                label,
+            );
+            if acted {
+                self.playback.cycle_repeat();
+            }
+        }
+        if acted {
+            ui.ctx.request_relayout();
+        }
+    }
+
+    /// A thin line with a target as tall as a finger. The song moves when the finger lifts.
+    fn seek_bar(&mut self, ui: &mut Ui, a: Rect) {
+        let id = ui.make_id("seek");
+        let r = ui.interact(id, a, Sense::Drag);
+        if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Slider, a) {
+            n.label("Position in the song");
+        }
+        if (r.held || r.released)
+            && let Some(p) = r.pointer
+        {
+            self.seek = Some(((p.x - a.min.x) / a.width()).clamp(0.0, 1.0));
+        }
+        if r.released
+            && let Some(f) = self.seek.take()
+        {
+            self.playback.seek(f);
+            ui.ctx.request_relayout();
+        }
+        if !r.held {
+            self.seek = None;
+        }
+        let done = self
+            .seek
+            .unwrap_or(self.playback.position / self.playback.duration().max(1.0));
+        let grown = ui.ctx.animate_bool(id.with("held"), r.held, Tuning::PRESS);
+        let h = 5.0 + 3.0 * grown;
+        let line = rect(a.min.x, a.center().y - h * 0.5, a.width(), h);
+        let knob = vec2(a.min.x + a.width() * done, a.center().y);
+        let mut p = ui.painter();
+        p.fill(line, Corner::Capsule, Color::white(0.2));
+        p.fill(
+            sub(line, 0.0, 0.0, line.width() * done, h),
+            Corner::Capsule,
+            WHITE,
+        );
+        p.fill(
+            Rect::from_center_size(knob, Vec2::splat(13.0 + 7.0 * grown)),
+            Corner::Capsule,
+            WHITE,
+        );
+    }
+
+    fn queue_button(&mut self, ui: &mut Ui, a: Rect) {
+        let open = self.nav.queue;
+        let (tapped, down) = tap(ui, "queue", a, "Queue");
+        let b = a.shrink(2.0 * down);
+        let material = ui.ctx.theme.regular;
+        ui.glass(
+            ui.make_id("queue glass"),
+            b,
+            Corner::Capsule,
+            material,
+            false,
+        );
+        if open {
+            ui.painter().fill(b, Corner::Capsule, WHITE);
+        }
+        let color = if open { INK } else { WHITE };
+        ui.painter()
+            .icon(vec2(b.min.x + 36.0, b.center().y), 21.0, Icon::Queue, color);
+        text(
+            ui,
+            sub(b, 56.0, 0.0, b.width() - 62.0, b.height()),
+            "Queue",
+            15.0,
+            Weight::Semibold,
+            color,
+        );
+        if tapped {
+            self.nav.queue = !open;
+            ui.ctx.request_relayout();
+        }
+    }
+
+    /// What comes after the current song.
+    fn queue(&mut self, ui: &mut Ui, a: Rect) {
+        let head = sub(a, PAD, 0.0, a.width() - 2.0 * PAD, 30.0);
+        text(ui, head, "Up next", 21.0, Weight::Bold, WHITE);
+        let list = Rect {
+            min: vec2(a.min.x, head.max.y + 6.0),
+            max: a.max,
+        };
+        let next: Vec<(usize, usize)> = self
+            .playback
+            .queue
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(self.playback.index + 1)
+            .collect();
+        ui.in_rect("queue", list, |ui| {
+            ScrollArea::new()
+                .height(list.height())
+                .fade(20.0, 30.0)
+                .show(ui, |ui| {
+                    ui.spacing = 0.0;
+                    if next.is_empty() {
+                        nothing(
+                            ui,
+                            Icon::Queue,
+                            "End of the queue",
+                            "Repeat all starts it over.",
+                        );
+                    }
+                    for (at, t) in next {
+                        let track = &TRACKS[t];
+                        let a = row(ui, 58.0);
+                        let (tapped, down) = tap(ui, ("queued", t), a, track.title);
+                        if down > 0.01 {
+                            ui.painter().fill(
+                                a.shrink2(vec2(8.0, 2.0)),
+                                14.0,
+                                Color::white(0.1 * down),
+                            );
+                        }
+                        self.art
+                            .paint(ui, sub(a, PAD, 7.0, 44.0, 44.0), track.album, 8.0);
+                        let w = a.width() - PAD * 2.0 - 108.0;
+                        text(
+                            ui,
+                            sub(a, PAD + 56.0, 9.0, w, 21.0),
+                            track.title,
+                            15.5,
+                            Weight::Semibold,
+                            WHITE,
+                        );
+                        text(
+                            ui,
+                            sub(a, PAD + 56.0, 31.0, w, 18.0),
+                            track.artist,
+                            13.0,
+                            Weight::Regular,
+                            MUTED,
+                        );
+                        let time = clock(track.seconds as f32);
+                        text(
+                            ui,
+                            sub(a, a.width() - PAD - 36.0, 0.0, 36.0, a.height()),
+                            &time,
+                            12.5,
+                            Weight::Regular,
+                            MUTED,
+                        );
+                        if tapped {
+                            self.playback.play_queued(at);
+                            ui.ctx.request_relayout();
+                        }
+                    }
+                });
+        });
+    }
+}

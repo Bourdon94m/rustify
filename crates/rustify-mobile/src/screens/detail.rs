@@ -1,0 +1,111 @@
+//! One album or playlist.
+
+use rust_glass::prelude::*;
+
+use super::{kind, name, nothing, songs};
+use crate::Rustify;
+use crate::kit::*;
+use crate::sample::{COLLECTIONS, TRACKS};
+
+impl Rustify {
+    pub(super) fn detail(&mut self, ui: &mut Ui, n: usize) {
+        let tracks = self.playback.tracks(n);
+        // The cover, centred. The back button floats at its left.
+        ui.space(12.0);
+        let z = (ui.available_width() * 0.56).min(232.0).round();
+        let a = row(ui, z);
+        let art = Rect::from_center_size(a.center(), Vec2::splat(z));
+        ui.painter().shadow(art, 18.0, 30.0, Color::black(0.45));
+        self.art.paint(ui, art, n, 18.0);
+        ui.space(16.0);
+
+        let a = padded_row(ui, 34.0);
+        text(ui, a, name(n), 26.0, Weight::Bold, WHITE);
+        let by = COLLECTIONS.get(n).map_or("The songs you liked", |c| c.by);
+        let a = padded_row(ui, 22.0);
+        text(ui, a, by, 15.0, Weight::Semibold, WHITE);
+
+        // Facts on the left, shuffle and play on the right.
+        let a = padded_row(ui, 64.0);
+        let minutes = tracks
+            .iter()
+            .map(|&t| TRACKS[t].seconds)
+            .sum::<u32>()
+            .div_ceil(60);
+        let facts = format!("{} · {} · {minutes} min", kind(n), songs(tracks.len()));
+        text(
+            ui,
+            sub(a, 0.0, 0.0, a.width() - 130.0, 64.0),
+            &facts,
+            13.5,
+            Weight::Regular,
+            MUTED,
+        );
+        if tracks.is_empty() {
+            ui.space(12.0);
+            nothing(
+                ui,
+                Icon::Heart,
+                "No liked songs yet",
+                "Tap the heart next to a song.",
+            );
+            return;
+        }
+        let here = self.playback.context == n && self.playback.current().is_some();
+        let playing = here && self.playback.playing;
+        let shuffle = sub(a, a.width() - 120.0, 8.0, 48.0, 48.0);
+        if mode_button(
+            ui,
+            "shuffle",
+            shuffle,
+            Icon::Shuffle,
+            here && self.playback.shuffle,
+            "Shuffle",
+        ) {
+            if here {
+                let on = !self.playback.shuffle;
+                self.playback.set_shuffle(on);
+            } else {
+                self.playback.play_shuffled(n);
+            }
+            ui.ctx.request_relayout();
+        }
+        if play_button(
+            ui,
+            "play",
+            sub(a, a.width() - 60.0, 2.0, 60.0, 60.0),
+            playing,
+        ) {
+            if here {
+                self.playback.toggle();
+            } else {
+                self.playback.play(n, 0);
+            }
+            ui.ctx.request_relayout();
+        }
+        ui.space(4.0);
+        for (at, t) in tracks.into_iter().enumerate() {
+            self.track_row(ui, n, at, t);
+        }
+    }
+
+    /// Floats over the page, so that it stays at hand while the list scrolls.
+    pub(super) fn back_button(&mut self, ctx: &mut Context, n: usize) {
+        let at = rect(
+            ctx.screen.min.x + self.insets.left + 12.0,
+            self.insets.top + 6.0,
+            TOUCH,
+            TOUCH,
+        );
+        let material = ctx.theme.regular;
+        Panel::new(("back", n), at)
+            .corner(Corner::Capsule)
+            .material(material)
+            .padding(0.0)
+            .show(ctx, |ui| {
+                if icon_button(ui, "back", at, Icon::ChevronLeft, 24.0, WHITE, "Back") {
+                    self.back(ui.ctx);
+                }
+            });
+    }
+}

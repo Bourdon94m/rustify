@@ -1,0 +1,141 @@
+//! What floats over every page: the mini player and the tab bar under it.
+
+use rust_glass::prelude::*;
+
+use crate::Rustify;
+use crate::kit::*;
+use crate::sample::TRACKS;
+use crate::state::Tab;
+
+/// Height of the tab bar of rust-glass.
+const TABS: f32 = 62.0;
+const MINI: f32 = 64.0;
+const GAP: f32 = 8.0;
+
+impl Rustify {
+    /// How much of the bottom of the screen the floating bars cover, and a breath above them.
+    pub(crate) fn clearance(&self) -> f32 {
+        self.insets.bottom
+            + GAP
+            + TABS
+            + GAP
+            + if self.playback.current().is_some() {
+                MINI + 12.0
+            } else {
+                0.0
+            }
+    }
+
+    pub(crate) fn floating_bars(&mut self, ctx: &mut Context) {
+        let screen = ctx.screen;
+        let bottom = screen.max.y - self.insets.bottom - GAP;
+        let center = vec2(
+            (screen.min.x + self.insets.left + screen.max.x - self.insets.right) * 0.5,
+            bottom - TABS * 0.5,
+        );
+        let tabs = [
+            (Icon::Home, "Home"),
+            (Icon::Search, "Search"),
+            (Icon::Library, "Library"),
+        ];
+        let all = [Tab::Home, Tab::Search, Tab::Library];
+        let mut chosen = self.nav.tab as usize;
+        let changed = TabBar::new(&mut chosen, &tabs).show_at(ctx, Id::new("tabs"), center);
+        // A second press on the tab that is shown goes back to its first page.
+        let area = Rect::from_center_size(center, vec2(248.0, TABS));
+        let again = ctx.input.released && area.contains(ctx.input.press_origin);
+        if changed || again {
+            self.nav.select(all[chosen]);
+            ctx.request_relayout();
+        }
+        if self.playback.current().is_some() {
+            let x = screen.min.x + self.insets.left + 10.0;
+            let w = screen.width() - self.insets.left - self.insets.right - 20.0;
+            self.mini_player(ctx, rect(x, bottom - TABS - GAP - MINI, w, MINI));
+        }
+    }
+
+    fn mini_player(&mut self, ctx: &mut Context, at: Rect) {
+        let Some(t) = self.playback.current() else {
+            return;
+        };
+        let track = &TRACKS[t];
+        let material = ctx.theme.thick;
+        Panel::new("mini", at)
+            .corner(22.0)
+            .material(material)
+            .padding(0.0)
+            .show(ctx, |ui| {
+                let a = at;
+                // The whole bar opens the player. The buttons are drawn later, so they come first.
+                let (open, _) = tap(ui, "open", a, "Open player");
+                self.art
+                    .paint(ui, sub(a, 10.0, 9.0, 46.0, 46.0), track.album, 10.0);
+                let w = a.width() - 68.0 - 108.0;
+                text(
+                    ui,
+                    sub(a, 68.0, 11.0, w, 22.0),
+                    track.title,
+                    15.0,
+                    Weight::Semibold,
+                    WHITE,
+                );
+                text(
+                    ui,
+                    sub(a, 68.0, 33.0, w, 19.0),
+                    track.artist,
+                    13.0,
+                    Weight::Regular,
+                    MUTED,
+                );
+                let liked = self.playback.liked.contains(&t);
+                let (color, label) = if liked {
+                    (PINK, "Unlike")
+                } else {
+                    (MUTED, "Like")
+                };
+                if icon_button(
+                    ui,
+                    "like",
+                    sub(a, a.width() - 104.0, 10.0, TOUCH, TOUCH),
+                    Icon::Heart,
+                    22.0,
+                    color,
+                    label,
+                ) {
+                    self.playback.toggle_like(t);
+                    ui.ctx.request_relayout();
+                }
+                let play = if self.playback.playing {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                };
+                if icon_button(
+                    ui,
+                    "play",
+                    sub(a, a.width() - 56.0, 8.0, 48.0, 48.0),
+                    play,
+                    26.0,
+                    WHITE,
+                    "Play or pause",
+                ) {
+                    self.playback.toggle();
+                    ui.ctx.request_relayout();
+                }
+                let line = sub(a, 18.0, a.height() - 5.0, a.width() - 36.0, 2.0);
+                let done = self.playback.position / self.playback.duration().max(1.0);
+                let mut p = ui.painter();
+                p.fill(line, Corner::Capsule, Color::white(0.18));
+                p.fill(
+                    sub(line, 0.0, 0.0, line.width() * done, 2.0),
+                    Corner::Capsule,
+                    ACCENT,
+                );
+                if open {
+                    self.nav.player = true;
+                    ui.ctx.request_relayout();
+                }
+            });
+    }
+}

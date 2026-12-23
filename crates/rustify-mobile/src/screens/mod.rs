@@ -1,0 +1,278 @@
+//! The pages, and the rows they share.
+
+mod detail;
+mod home;
+mod library;
+mod player;
+mod search;
+
+use rust_glass::prelude::*;
+use rust_glass::widgets::panel::region;
+use rust_glass::widgets::scroll::scroll_position;
+
+use crate::Rustify;
+use crate::kit::*;
+use crate::sample::{COLLECTIONS, Kind, LIKED, TRACKS};
+use crate::state::Tab;
+
+/// The name and the line under it of a collection, Liked Songs included.
+fn name(n: usize) -> &'static str {
+    COLLECTIONS.get(n).map_or("Liked Songs", |c| c.name)
+}
+
+fn kind(n: usize) -> &'static str {
+    match COLLECTIONS.get(n).map(|c| c.kind) {
+        Some(Kind::Album) => "Album",
+        _ => "Playlist",
+    }
+}
+
+fn songs(n: usize) -> String {
+    if n == 1 {
+        "1 song".into()
+    } else {
+        format!("{n} songs")
+    }
+}
+
+impl Rustify {
+    pub(crate) fn screens(&mut self, ctx: &mut Context) {
+        let slide = ctx.animate(
+            Id::new("player slide"),
+            self.nav.player as u8 as f32,
+            Tuning::SMOOTH,
+        );
+        // Pages hidden behind the whole player are not worth drawing.
+        if slide < 0.999 || !self.nav.player {
+            self.pages(ctx);
+            self.floating_bars(ctx);
+        }
+        if slide > 0.001 {
+            self.player_screen(ctx, slide);
+        }
+    }
+
+    fn pages(&mut self, ctx: &mut Context) {
+        let page = self.nav.page();
+        // The wallpaper is the artwork of what plays; a detail page brings its own.
+        let song = self.playback.current().map(|t| TRACKS[t].album);
+        self.art.wallpaper(ctx, page.or(song).unwrap_or(LIKED));
+
+        let tab = self.nav.tab;
+        let screen = ctx.screen;
+        let area = Rect {
+            min: vec2(screen.min.x + self.insets.left, screen.min.y),
+            max: vec2(screen.max.x - self.insets.right, screen.max.y),
+        };
+        let (top, bottom) = (self.insets.top, self.clearance());
+        region(ctx, ("page", tab as u8, page), area, |ui| {
+            // How far a detail page has scrolled its cover and name out of sight, from 0 to 1.
+            let gone = ((scroll_position(ui, "scroll").y - 230.0) / 60.0).clamp(0.0, 1.0);
+            ScrollArea::new()
+                .insets(top, bottom)
+                .fade(top + 14.0, 110.0)
+                .show(ui, |ui| {
+                    ui.spacing = 0.0;
+                    match (page, tab) {
+                        (Some(n), _) => self.detail(ui, n),
+                        (None, Tab::Home) => self.home(ui),
+                        (None, Tab::Search) => self.search(ui),
+                        (None, Tab::Library) => self.library(ui),
+                    }
+                });
+            // Night under the floating bars and the status bar, so that what scrolls past does
+            // not fight with them.
+            let night = Color::hex(0x090911);
+            let down = vec2(0.0, 1.0);
+            let under = Rect {
+                min: vec2(screen.min.x, screen.max.y - bottom - 12.0),
+                max: screen.max,
+            };
+            ui.painter()
+                .gradient(under, 0.0, night.fade(0.0), night.fade(0.9), down);
+            let over = Rect {
+                min: screen.min,
+                max: vec2(screen.max.x, screen.min.y + top + 16.0),
+            };
+            ui.painter()
+                .gradient(over, 0.0, night.fade(0.85), night.fade(0.0), down);
+            // Then a bar with the name comes in behind the back button, so that rows pass under it.
+            if let Some(n) = page.filter(|_| gone > 0.0) {
+                let bar = Rect {
+                    min: screen.min,
+                    max: vec2(screen.max.x, screen.min.y + top + 56.0),
+                };
+                ui.painter().fill(bar, 0.0, night.fade(0.96 * gone));
+                let soft = Rect {
+                    min: vec2(bar.min.x, bar.max.y),
+                    max: vec2(bar.max.x, bar.max.y + 18.0),
+                };
+                ui.painter()
+                    .gradient(soft, 0.0, night.fade(0.96 * gone), night.fade(0.0), down);
+                let at = rect(
+                    screen.min.x + 64.0,
+                    screen.min.y + top + 6.0,
+                    screen.width() - 128.0,
+                    TOUCH,
+                );
+                centered(ui, at, name(n), 17.0, Weight::Semibold, WHITE.fade(gone));
+            }
+        });
+        if let Some(n) = page {
+            self.back_button(ctx, n);
+        }
+    }
+
+    fn open(&mut self, ui: &mut Ui, collection: usize) {
+        self.nav.open(collection);
+        ui.ctx.request_relayout();
+    }
+
+    /// A song of `collection`, its `at`-th: cover, title, artist and a heart. A tap plays it.
+    fn track_row(&mut self, ui: &mut Ui, collection: usize, at: usize, t: usize) {
+        let track = &TRACKS[t];
+        let a = row(ui, 62.0);
+        if !a.intersects(&ui.clip) {
+            return;
+        }
+        let (tapped, down) = tap(ui, ("track", collection, t), a, track.title);
+        let on = self.playback.current() == Some(t);
+        if on || down > 0.01 {
+            let k = if on { 0.10 } else { 0.0 } + 0.08 * down;
+            ui.painter()
+                .fill(a.shrink2(vec2(8.0, 2.0)), 14.0, Color::white(k));
+        }
+        let art = sub(a, PAD, 8.0, 46.0, 46.0);
+        self.art.paint(ui, art, track.album, 8.0);
+        if on {
+            ui.painter().fill(art, 8.0, Color::black(0.55));
+            bars(ui, art.center(), 22.0, self.playback.playing);
+        }
+        let x = PAD + 58.0;
+        let w = a.width() - x - TOUCH - 10.0;
+        text(
+            ui,
+            sub(a, x, 10.0, w, 22.0),
+            track.title,
+            16.0,
+            Weight::Semibold,
+            if on { ACCENT } else { WHITE },
+        );
+        let line = format!("{} · {}", track.artist, clock(track.seconds as f32));
+        text(
+            ui,
+            sub(a, x, 33.0, w, 19.0),
+            &line,
+            13.0,
+            Weight::Regular,
+            MUTED,
+        );
+        let liked = self.playback.liked.contains(&t);
+        let (color, label) = if liked {
+            (PINK, "Unlike")
+        } else {
+            (Color::white(0.34), "Like")
+        };
+        let heart = sub(a, a.width() - TOUCH - 6.0, 9.0, TOUCH, TOUCH);
+        if icon_button(
+            ui,
+            ("like", collection, t),
+            heart,
+            Icon::Heart,
+            21.0,
+            color,
+            label,
+        ) {
+            self.playback.toggle_like(t);
+            ui.ctx.request_relayout();
+        } else if tapped {
+            self.playback.play(collection, at);
+            ui.ctx.request_relayout();
+        }
+    }
+
+    /// A collection as a row of a list. A tap opens it.
+    fn collection_row(&mut self, ui: &mut Ui, n: usize) {
+        let a = row(ui, 76.0);
+        if !a.intersects(&ui.clip) {
+            return;
+        }
+        let (tapped, down) = tap(ui, ("collection", n), a, name(n));
+        if down > 0.01 {
+            ui.painter()
+                .fill(a.shrink2(vec2(8.0, 2.0)), 16.0, Color::white(0.09 * down));
+        }
+        self.art.paint(ui, sub(a, PAD, 8.0, 60.0, 60.0), n, 10.0);
+        let x = PAD + 74.0;
+        let w = a.width() - x - 36.0;
+        let on = self.playback.current().is_some() && self.playback.context == n;
+        text(
+            ui,
+            sub(a, x, 15.0, w, 23.0),
+            name(n),
+            16.5,
+            Weight::Semibold,
+            if on { ACCENT } else { WHITE },
+        );
+        let line = match COLLECTIONS.get(n) {
+            Some(c) if c.kind == Kind::Album => format!("Album · {}", c.by),
+            _ => format!("Playlist · {}", songs(self.playback.tracks(n).len())),
+        };
+        text(
+            ui,
+            sub(a, x, 40.0, w, 20.0),
+            &line,
+            13.5,
+            Weight::Regular,
+            MUTED,
+        );
+        if on {
+            bars(
+                ui,
+                vec2(a.max.x - PAD - 10.0, a.center().y),
+                18.0,
+                self.playback.playing,
+            );
+        }
+        if tapped {
+            self.open(ui, n);
+        }
+    }
+}
+
+/// The title of a page.
+fn title(ui: &mut Ui, s: &str) {
+    ui.space(10.0);
+    let a = padded_row(ui, 44.0);
+    text(ui, a, s, 30.0, Weight::Bold, WHITE);
+}
+
+fn section(ui: &mut Ui, s: &str) {
+    ui.space(22.0);
+    let a = padded_row(ui, 30.0);
+    text(ui, a, s, 21.0, Weight::Bold, WHITE);
+    ui.space(8.0);
+}
+
+/// A message where a list would be.
+fn nothing(ui: &mut Ui, icon: Icon, heading: &str, detail: &str) {
+    let a = padded_row(ui, 170.0);
+    ui.painter()
+        .icon(vec2(a.center().x, a.min.y + 56.0), 38.0, icon, MUTED);
+    centered(
+        ui,
+        sub(a, 0.0, 90.0, a.width(), 28.0),
+        heading,
+        19.0,
+        Weight::Semibold,
+        WHITE,
+    );
+    centered(
+        ui,
+        sub(a, 0.0, 120.0, a.width(), 24.0),
+        detail,
+        14.0,
+        Weight::Regular,
+        MUTED,
+    );
+}
