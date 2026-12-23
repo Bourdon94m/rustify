@@ -1,17 +1,13 @@
 //! Made-up music. No file, no network: covers are drawn in [`crate::art`].
 
+use crate::library::Kind;
+
 pub struct Track {
     pub title: &'static str,
     pub artist: &'static str,
     /// Index into [`COLLECTIONS`] of the album, whose cover the track wears.
     pub album: usize,
     pub seconds: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Album,
-    Playlist,
 }
 
 pub struct Collection {
@@ -21,9 +17,6 @@ pub struct Collection {
     pub kind: Kind,
     pub tracks: &'static [usize],
 }
-
-/// The Liked Songs list. It has no entry in [`COLLECTIONS`]: its tracks are what the listener liked.
-pub const LIKED: usize = COLLECTIONS.len();
 
 pub const GENRES: &[(&str, u32)] = &[
     ("Electronic", 0x7b4dff),

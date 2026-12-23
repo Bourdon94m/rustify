@@ -5,7 +5,7 @@ use rust_glass::prelude::*;
 use super::title;
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::{COLLECTIONS, Kind, LIKED};
+use crate::library::Kind;
 
 impl Rustify {
     pub(super) fn library(&mut self, ui: &mut Ui) {
@@ -17,11 +17,12 @@ impl Rustify {
         }
         ui.space(10.0);
         let filter = self.filter;
-        let playlists = (0..COLLECTIONS.len())
-            .filter(|&n| filter != 2 && COLLECTIONS[n].kind == Kind::Playlist);
-        let albums =
-            (0..COLLECTIONS.len()).filter(|&n| filter != 1 && COLLECTIONS[n].kind == Kind::Album);
-        let liked = (filter != 2).then_some(LIKED);
+        let library = self.playback.library.clone();
+        let collections = &library.collections;
+        let of = |kind| (0..collections.len()).filter(move |&n| collections[n].kind == kind);
+        let playlists = of(Kind::Playlist).filter(|_| filter != 2);
+        let albums = of(Kind::Album).filter(|_| filter != 1);
+        let liked = (filter != 2).then_some(library.liked());
         let list: Vec<usize> = liked.into_iter().chain(playlists).chain(albums).collect();
         for n in list {
             self.collection_row(ui, n);

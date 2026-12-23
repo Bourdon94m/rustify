@@ -2,7 +2,7 @@
 
 use rust_glass::prelude::*;
 
-use crate::sample::{COLLECTIONS, LIKED};
+use crate::library::{Kind, Library, UNKNOWN_ALBUM};
 
 const COVER: usize = 384;
 const WALL: usize = 64;
@@ -39,10 +39,10 @@ const PALETTES: [[u32; 3]; 12] = [
 ];
 
 /// The colour of the point `(x, y)` of cover `n`, both from 0 to 1.
-fn shade(n: usize, x: f32, y: f32) -> Rgb {
+fn shade(n: usize, liked: bool, x: f32, y: f32) -> Rgb {
     let [a, b, c] = PALETTES[n % PALETTES.len()].map(rgb);
     let ground = mix(a, b, (x * 0.35 + y * 0.9) - 0.1);
-    if n == LIKED {
+    if liked {
         return mix(rgb(0x4b23b8), rgb(0xd8b4ff), (x + y) * 0.5);
     }
     match n % 6 {
@@ -114,12 +114,13 @@ fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn cover(n: usize) -> Vec<Rgb> {
+fn cover(n: usize, liked: bool) -> Vec<Rgb> {
     let mut out = Vec::with_capacity(COVER * COVER);
     for y in 0..COVER {
         for x in 0..COVER {
             out.push(shade(
                 n,
+                liked,
                 (x as f32 + 0.5) / COVER as f32,
                 (y as f32 + 0.5) / COVER as f32,
             ));
@@ -178,32 +179,129 @@ fn wall(cover: &[Rgb]) -> Vec<u8> {
         .collect()
 }
 
+/// The largest side of an embedded cover that is read, so that one file cannot take all memory.
+const MAX_SIDE: u32 = 4096;
+
+/// The cover of a file, cut square and brought to the size of the others.
+fn embedded(path: &std::path::Path) -> Option<Vec<Rgb>> {
+    let data = rustify_audio::probe_embedded_cover(path)?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    reader.limits(limits);
+    let side = COVER as u32;
+    let square = reader
+        .decode()
+        .ok()?
+        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+        .into_rgb8();
+    Some(
+        square
+            .pixels()
+            .map(|p| p.0.map(|v| v as f32 / 255.0))
+            .collect(),
+    )
+}
+
+/// The pixels of one collection, ready to upload.
+pub struct Picture {
+    cover: Vec<u8>,
+    wall: Vec<u8>,
+}
+
+fn picture(c: &[Rgb]) -> Picture {
+    Picture {
+        cover: c
+            .iter()
+            .flat_map(|p| [byte(p[0]), byte(p[1]), byte(p[2]), 255])
+            .collect(),
+        wall: wall(c),
+    }
+}
+
+/// The pictures of a library.
+pub struct Pictures {
+    /// One for every collection, then Liked Songs, then those of single files.
+    pub list: Vec<Picture>,
+    /// The picture each track wears.
+    pub tracks: Vec<usize>,
+}
+
+/// An album wears the first cover found in its files, the other collections are drawn. Files
+/// that name no album only share a list, so each of them wears its own cover. Slow with files:
+/// not for the thread that draws.
+pub fn pictures(library: &Library) -> Pictures {
+    let file = |t: usize| library.tracks[t].path.as_deref();
+    let mut tracks: Vec<usize> = library.tracks.iter().map(|t| t.album).collect();
+    let mut own = Vec::new();
+    let mut list: Vec<Picture> = (0..=library.liked())
+        .map(|n| {
+            let album = library.collections.get(n).filter(|c| c.kind == Kind::Album);
+            let found = album.and_then(|c| {
+                if c.name != UNKNOWN_ALBUM || c.tracks.len() == 1 {
+                    return c.tracks.iter().filter_map(|&t| file(t)).find_map(embedded);
+                }
+                for &t in &c.tracks {
+                    if let Some(cover) = file(t).and_then(embedded) {
+                        tracks[t] = library.liked() + 1 + own.len();
+                        own.push(picture(&cover));
+                    }
+                }
+                None
+            });
+            picture(&found.unwrap_or_else(|| cover(n, n == library.liked())))
+        })
+        .collect();
+    list.append(&mut own);
+    Pictures { list, tracks }
+}
+
+#[cfg(test)]
+impl Picture {
+    pub fn cover(&self) -> &[u8] {
+        &self.cover
+    }
+}
+
 #[derive(Default)]
 pub struct Art {
     covers: Vec<ImageId>,
     walls: Vec<ImageId>,
+    /// The picture of Liked Songs, which gets a heart.
+    liked: usize,
+    tracks: Vec<usize>,
     shown: Option<usize>,
     before: Option<usize>,
     since: f64,
 }
 
 impl Art {
-    /// Draws and uploads every picture. Call once, from `App::setup`.
-    pub fn load(&mut self, ctx: &mut Context) {
-        for n in 0..=COLLECTIONS.len() {
-            let c = cover(n);
-            let rgba = c
-                .iter()
-                .flat_map(|p| [byte(p[0]), byte(p[1]), byte(p[2]), 255])
-                .collect();
+    /// Uploads the pictures of a library, in place of those of the one before.
+    pub fn load(&mut self, ctx: &mut Context, liked: usize, pictures: Pictures) {
+        for id in self.covers.drain(..).chain(self.walls.drain(..)) {
+            ctx.remove_image(id);
+        }
+        self.shown = None;
+        self.before = None;
+        self.liked = liked;
+        self.tracks = pictures.tracks;
+        for p in pictures.list {
             self.covers
-                .push(ctx.add_image(COVER as u32, COVER as u32, rgba));
+                .push(ctx.add_image(COVER as u32, COVER as u32, p.cover));
             self.walls
-                .push(ctx.add_image(WALL as u32, WALL as u32, wall(&c)));
+                .push(ctx.add_image(WALL as u32, WALL as u32, p.wall));
         }
     }
 
-    /// Paints the cover of collection `n` into `a`.
+    /// The picture track `t` wears.
+    pub fn of(&self, t: usize) -> usize {
+        self.tracks[t]
+    }
+
+    /// Paints picture `n`, that of collection `n` or of [`Art::of`] a track, into `a`.
     pub fn paint(&self, ui: &mut Ui, a: Rect, n: usize, radius: f32) {
         let mut p = ui.painter();
         p.image(
@@ -213,7 +311,7 @@ impl Art {
             rect(0.0, 0.0, 1.0, 1.0),
             Color::WHITE,
         );
-        if n == LIKED {
+        if n == self.liked {
             p.icon(a.center(), a.width() * 0.46, Icon::Heart, Color::WHITE);
         }
     }

@@ -1,27 +1,25 @@
 //! The pages, and the rows they share.
 
 mod detail;
+mod gate;
 mod home;
 mod library;
 mod player;
 mod search;
 
+use rust_glass::context::Order;
 use rust_glass::prelude::*;
 use rust_glass::widgets::panel::region;
 use rust_glass::widgets::scroll::scroll_position;
 
 use crate::Rustify;
+use crate::device::Gate;
 use crate::kit::*;
-use crate::sample::{COLLECTIONS, Kind, LIKED, TRACKS};
+use crate::library::{Kind, Library};
 use crate::state::Tab;
 
-/// The name and the line under it of a collection, Liked Songs included.
-fn name(n: usize) -> &'static str {
-    COLLECTIONS.get(n).map_or("Liked Songs", |c| c.name)
-}
-
-fn kind(n: usize) -> &'static str {
-    match COLLECTIONS.get(n).map(|c| c.kind) {
+fn kind(library: &Library, n: usize) -> &'static str {
+    match library.collections.get(n).map(|c| c.kind) {
         Some(Kind::Album) => "Album",
         _ => "Playlist",
     }
@@ -43,6 +41,11 @@ impl Rustify {
             Tuning::SMOOTH,
         );
         self.wide = ctx.screen.width() > ctx.screen.height();
+        let gate = Rustify::gate(self);
+        if gate != Gate::Open {
+            self.gate_screen(ctx, gate);
+            return;
+        }
         // Pages hidden behind the whole player are not worth drawing.
         if slide < 0.999 || !self.nav.player {
             self.pages(ctx);
@@ -53,11 +56,44 @@ impl Rustify {
         }
     }
 
+    /// What went wrong, for a few seconds under the status bar. The toasts of `rust-glass`
+    /// would lie behind that bar.
+    pub(crate) fn show_notice(&mut self, ctx: &mut Context) {
+        if std::mem::take(&mut self.unsaid) {
+            self.said = Some(ctx.time);
+        }
+        let (Some(since), Some(notice)) = (self.said, self.notice.clone()) else {
+            return;
+        };
+        let left = 4.0 - (ctx.time - since);
+        if left <= 0.0 {
+            self.said = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        let screen = ctx.screen;
+        let wide = ctx.measure(&notice, 14.0, Weight::Semibold).x + 32.0;
+        let w = (wide + 2.0).ceil().min(screen.width() - 32.0);
+        let x = (screen.center().x - w * 0.5).round();
+        let a = rect(x, self.insets.top + 8.0, w, 44.0);
+        let id = Id::new("notice");
+        let layer = ctx.layer(id, Order::Toast);
+        let mut ui = Ui::new(ctx, layer, id, a);
+        ui.painter()
+            .shadow(a, Corner::Capsule, 18.0, Color::black(0.5));
+        ui.painter().fill(a, Corner::Capsule, Color::hex(0x3a3158));
+        let line = a.shrink2(vec2(16.0, 0.0));
+        centered(&mut ui, line, &notice, 14.0, Weight::Semibold, WHITE);
+    }
+
     fn pages(&mut self, ctx: &mut Context) {
         let page = self.nav.page();
         // The wallpaper is the artwork of what plays; a detail page brings its own.
-        let song = self.playback.current().map(|t| TRACKS[t].album);
-        self.art.wallpaper(ctx, page.or(song).unwrap_or(LIKED));
+        let library = self.playback.library.clone();
+        let song = self.playback.current().map(|t| self.art.of(t));
+        self.art
+            .wallpaper(ctx, page.or(song).unwrap_or(library.liked()));
 
         let tab = self.nav.tab;
         let screen = ctx.screen;
@@ -118,7 +154,14 @@ impl Rustify {
                     screen.width() - 128.0,
                     TOUCH,
                 );
-                centered(ui, at, name(n), 17.0, Weight::Semibold, WHITE.fade(gone));
+                centered(
+                    ui,
+                    at,
+                    library.name(n),
+                    17.0,
+                    Weight::Semibold,
+                    WHITE.fade(gone),
+                );
             }
         });
         if let Some(n) = page {
@@ -133,12 +176,13 @@ impl Rustify {
 
     /// A song of `collection`, its `at`-th: cover, title, artist and a heart. A tap plays it.
     fn track_row(&mut self, ui: &mut Ui, collection: usize, at: usize, t: usize) {
-        let track = &TRACKS[t];
+        let library = self.playback.library.clone();
+        let track = &library.tracks[t];
         let a = row(ui, 62.0);
         if !a.intersects(&ui.clip) {
             return;
         }
-        let (tapped, down) = tap(ui, ("track", collection, t), a, track.title);
+        let (tapped, down) = tap(ui, ("track", collection, t), a, &track.title);
         let on = self.playback.current() == Some(t);
         if on || down > 0.01 {
             let k = if on { 0.10 } else { 0.0 } + 0.08 * down;
@@ -146,7 +190,7 @@ impl Rustify {
                 .fill(a.shrink2(vec2(8.0, 2.0)), 14.0, Color::white(k));
         }
         let art = sub(a, PAD, 8.0, 46.0, 46.0);
-        self.art.paint(ui, art, track.album, 8.0);
+        self.art.paint(ui, art, self.art.of(t), 8.0);
         if on {
             ui.painter().fill(art, 8.0, Color::black(0.55));
             bars(ui, art.center(), 22.0, self.playback.playing);
@@ -156,12 +200,12 @@ impl Rustify {
         text(
             ui,
             sub(a, x, 10.0, w, 22.0),
-            track.title,
+            &track.title,
             16.0,
             Weight::Semibold,
             if on { ACCENT } else { WHITE },
         );
-        let line = format!("{} · {}", track.artist, clock(track.seconds as f32));
+        let line = format!("{} · {}", track.artist, clock(track.seconds));
         text(
             ui,
             sub(a, x, 33.0, w, 19.0),
@@ -196,11 +240,12 @@ impl Rustify {
 
     /// A collection as a row of a list. A tap opens it.
     fn collection_row(&mut self, ui: &mut Ui, n: usize) {
+        let library = self.playback.library.clone();
         let a = row(ui, 76.0);
         if !a.intersects(&ui.clip) {
             return;
         }
-        let (tapped, down) = tap(ui, ("collection", n), a, name(n));
+        let (tapped, down) = tap(ui, ("collection", n), a, library.name(n));
         if down > 0.01 {
             ui.painter()
                 .fill(a.shrink2(vec2(8.0, 2.0)), 16.0, Color::white(0.09 * down));
@@ -212,12 +257,12 @@ impl Rustify {
         text(
             ui,
             sub(a, x, 15.0, w, 23.0),
-            name(n),
+            library.name(n),
             16.5,
             Weight::Semibold,
             if on { ACCENT } else { WHITE },
         );
-        let line = match COLLECTIONS.get(n) {
+        let line = match library.collections.get(n) {
             Some(c) if c.kind == Kind::Album => format!("Album · {}", c.by),
             _ => format!("Playlist · {}", songs(self.playback.tracks(n).len())),
         };

@@ -5,17 +5,25 @@ use rust_glass::prelude::*;
 use super::{nothing, section, title};
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::{COLLECTIONS, GENRES, TRACKS, genre};
+use crate::library::Library;
+use crate::sample::{GENRES, genre};
 
-/// Tracks whose title, artist or genre contain `query`, and collections whose name or artist do.
-fn matches(query: &str) -> (Vec<usize>, Vec<usize>) {
+/// Tracks whose title, artist, album or genre contain `query`, and collections whose name or
+/// artist do.
+fn matches(library: &Library, query: &str) -> (Vec<usize>, Vec<usize>) {
     let q = query.trim().to_lowercase();
     let has = |s: &str| s.to_lowercase().contains(&q);
-    let tracks = (0..TRACKS.len())
-        .filter(|&t| has(TRACKS[t].title) || has(TRACKS[t].artist) || has(genre(TRACKS[t].album)))
+    let tracks = (0..library.tracks.len())
+        .filter(|&t| {
+            let t = &library.tracks[t];
+            has(&t.title)
+                || has(&t.artist)
+                || has(t.genre)
+                || (library.real && has(library.name(t.album)))
+        })
         .collect();
-    let collections = (0..COLLECTIONS.len())
-        .filter(|&n| has(COLLECTIONS[n].name) || has(COLLECTIONS[n].by))
+    let collections = (0..library.collections.len())
+        .filter(|&n| has(&library.collections[n].name) || has(&library.collections[n].by))
         .collect();
     (tracks, collections)
 }
@@ -40,12 +48,24 @@ impl Rustify {
                 ui.ctx.request_relayout();
             }
         }
+        let library = self.playback.library.clone();
         if self.query.trim().is_empty() {
-            section(ui, "Browse all");
-            self.genre_tiles(ui);
+            if library.real {
+                // Files are not sorted into genres to browse.
+                ui.space(24.0);
+                nothing(
+                    ui,
+                    Icon::Search,
+                    "Search your music",
+                    "By title, artist or album.",
+                );
+            } else {
+                section(ui, "Browse all");
+                self.genre_tiles(ui);
+            }
             return;
         }
-        let (tracks, collections) = matches(&self.query);
+        let (tracks, collections) = matches(&library, &self.query);
         if tracks.is_empty() && collections.is_empty() {
             ui.space(24.0);
             nothing(
@@ -60,8 +80,8 @@ impl Rustify {
             section(ui, "Songs");
             for t in tracks {
                 // A song found on its own plays on within its album.
-                let album = TRACKS[t].album;
-                let at = COLLECTIONS[album]
+                let album = library.tracks[t].album;
+                let at = library.collections[album]
                     .tracks
                     .iter()
                     .position(|&n| n == t)
@@ -124,11 +144,12 @@ mod tests {
 
     #[test]
     fn a_query_finds_songs_and_collections_without_regard_to_case() {
-        let (tracks, collections) = matches("  NOVA ");
+        let library = Library::sample();
+        let (tracks, collections) = matches(&library, "  NOVA ");
         assert_eq!(tracks, vec![0, 1, 2, 3]);
         assert_eq!(collections, vec![0]);
-        assert!(!matches("jazz").0.is_empty());
-        assert_eq!(matches("zzz"), (vec![], vec![]));
-        assert_eq!(COLLECTIONS[collections[0]].name, "Lighthouse Frequencies");
+        assert!(!matches(&library, "jazz").0.is_empty());
+        assert_eq!(matches(&library, "zzz"), (vec![], vec![]));
+        assert_eq!(library.name(collections[0]), "Lighthouse Frequencies");
     }
 }

@@ -3,10 +3,9 @@
 use rust_glass::context::Order;
 use rust_glass::prelude::*;
 
-use super::{name, nothing};
+use super::nothing;
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::TRACKS;
 use crate::state::Repeat;
 
 /// Height of the glass card with the title, seek bar and transport.
@@ -92,7 +91,7 @@ impl Rustify {
             self.nav.player = false;
             return;
         };
-        let album = TRACKS[t].album;
+        let album = self.art.of(t);
         let screen = ctx.screen;
         let full = screen.translate(vec2(0.0, (screen.height() * (1.0 - slide)).round()));
         let id = Id::new("player");
@@ -172,7 +171,7 @@ impl Rustify {
         centered(
             ui,
             sub(middle, 0.0, 21.0, middle.width(), 20.0),
-            name(self.playback.context),
+            self.playback.library.name(self.playback.context),
             14.5,
             Weight::Semibold,
             WHITE,
@@ -180,7 +179,8 @@ impl Rustify {
     }
 
     fn controls(&mut self, ui: &mut Ui, card: Rect, t: usize) {
-        let track = &TRACKS[t];
+        let library = self.playback.library.clone();
+        let track = &library.tracks[t];
         let material = ui.ctx.theme.thick;
         ui.glass(ui.make_id("controls glass"), card, 30.0, material, false);
         let a = card.shrink2(vec2(18.0, 0.0));
@@ -189,7 +189,7 @@ impl Rustify {
         text(
             ui,
             sub(a, 0.0, 16.0, w - 52.0, 29.0),
-            track.title,
+            &track.title,
             22.0,
             Weight::Bold,
             WHITE,
@@ -197,7 +197,7 @@ impl Rustify {
         text(
             ui,
             sub(a, 0.0, 47.0, w - 52.0, 21.0),
-            track.artist,
+            &track.artist,
             15.0,
             Weight::Regular,
             MUTED,
@@ -393,6 +393,7 @@ impl Rustify {
             .enumerate()
             .skip(self.playback.index + 1)
             .collect();
+        let library = self.playback.library.clone();
         ui.in_rect("queue", list, |ui| {
             ScrollArea::new()
                 .height(list.height())
@@ -408,9 +409,9 @@ impl Rustify {
                         );
                     }
                     for (at, t) in next {
-                        let track = &TRACKS[t];
+                        let track = &library.tracks[t];
                         let a = row(ui, 58.0);
-                        let (tapped, down) = tap(ui, ("queued", t), a, track.title);
+                        let (tapped, down) = tap(ui, ("queued", t), a, &track.title);
                         if down > 0.01 {
                             ui.painter().fill(
                                 a.shrink2(vec2(8.0, 2.0)),
@@ -419,12 +420,12 @@ impl Rustify {
                             );
                         }
                         self.art
-                            .paint(ui, sub(a, PAD, 7.0, 44.0, 44.0), track.album, 8.0);
+                            .paint(ui, sub(a, PAD, 7.0, 44.0, 44.0), self.art.of(t), 8.0);
                         let w = a.width() - PAD * 2.0 - 108.0;
                         text(
                             ui,
                             sub(a, PAD + 56.0, 9.0, w, 21.0),
-                            track.title,
+                            &track.title,
                             15.5,
                             Weight::Semibold,
                             WHITE,
@@ -432,12 +433,12 @@ impl Rustify {
                         text(
                             ui,
                             sub(a, PAD + 56.0, 31.0, w, 18.0),
-                            track.artist,
+                            &track.artist,
                             13.0,
                             Weight::Regular,
                             MUTED,
                         );
-                        let time = clock(track.seconds as f32);
+                        let time = clock(track.seconds);
                         text(
                             ui,
                             sub(a, a.width() - PAD - 36.0, 0.0, 36.0, a.height()),

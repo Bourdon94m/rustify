@@ -4,7 +4,6 @@ use rust_glass::prelude::*;
 
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::TRACKS;
 use crate::state::Tab;
 
 /// Height of the tab bar of rust-glass.
@@ -67,7 +66,8 @@ impl Rustify {
         let Some(t) = self.playback.current() else {
             return;
         };
-        let track = &TRACKS[t];
+        let library = self.playback.library.clone();
+        let track = &library.tracks[t];
         let material = ctx.theme.thick;
         Panel::new("mini", at)
             .corner(22.0)
@@ -78,12 +78,12 @@ impl Rustify {
                 // The whole bar opens the player. The buttons are drawn later, so they come first.
                 let (open, _) = tap(ui, "open", a, "Open player");
                 self.art
-                    .paint(ui, sub(a, 10.0, 9.0, 46.0, 46.0), track.album, 10.0);
+                    .paint(ui, sub(a, 10.0, 9.0, 46.0, 46.0), self.art.of(t), 10.0);
                 let w = a.width() - 68.0 - 108.0;
                 text(
                     ui,
                     sub(a, 68.0, 11.0, w, 22.0),
-                    track.title,
+                    &track.title,
                     15.0,
                     Weight::Semibold,
                     WHITE,
@@ -91,7 +91,7 @@ impl Rustify {
                 text(
                     ui,
                     sub(a, 68.0, 33.0, w, 19.0),
-                    track.artist,
+                    &track.artist,
                     13.0,
                     Weight::Regular,
                     MUTED,

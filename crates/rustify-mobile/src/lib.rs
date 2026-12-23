@@ -1,17 +1,31 @@
 //! The phone interface of Rustify, on the same `rust-glass` renderer as the desktop app.
 //!
-//! The music is made up and **playback is simulated**, see [`state`].
+//! On a phone, and in the preview given a folder, it plays real files. Without one it shows
+//! made-up music and **playback is simulated**.
 
 mod art;
 mod bars;
+mod deck;
+mod device;
 mod kit;
-pub mod sample;
+pub mod library;
+#[cfg(target_os = "android")]
+mod platform;
+mod sample;
 mod screens;
 pub mod state;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
+pub use device::{Access, Gate};
+use library::Library;
 use state::{Nav, Playback};
 
 /// The parts of the screen the system keeps for itself, in points.
@@ -49,6 +63,15 @@ pub struct Rustify {
     /// When the simulated clock was last moved on.
     clock: Option<f64>,
     art: art::Art,
+    deck: deck::Deck,
+    /// Where real music comes from. `None` with the made-up music.
+    device: Option<device::Device>,
+    /// The last thing that went wrong.
+    pub notice: Option<String>,
+    /// The listener was not shown it yet.
+    unsaid: bool,
+    /// Since when it is on the screen.
+    said: Option<f64>,
 }
 
 impl Default for Rustify {
@@ -58,15 +81,7 @@ impl Default for Rustify {
 }
 
 impl Rustify {
-    /// Starts on Home, with a song loaded and paused.
-    pub fn new() -> Self {
-        let mut playback = Playback::default();
-        playback.liked.extend([0, 5, 9, 17, 23]);
-        for collection in [2, 8, 4, 6] {
-            playback.play(collection, 0);
-        }
-        playback.playing = false;
-        playback.seek(0.36);
+    fn with(playback: Playback, device: Option<device::Device>) -> Self {
         Self {
             nav: Nav::default(),
             playback,
@@ -78,15 +93,69 @@ impl Rustify {
             seek: None,
             clock: None,
             art: art::Art::default(),
+            deck: deck::Deck::default(),
+            device,
+            notice: None,
+            unsaid: false,
+            said: None,
+        }
+    }
+
+    /// The made-up music, on Home, with a song loaded and paused.
+    pub fn new() -> Self {
+        let mut playback = Playback::new(Arc::new(Library::sample()));
+        playback.liked.extend([0, 5, 9, 17, 23]);
+        for collection in [2, 8, 4, 6] {
+            playback.play(collection, 0);
+        }
+        playback.playing = false;
+        playback.seek(0.36);
+        Self::with(playback, None)
+    }
+
+    /// The audio files in `folder`, which the interface calls `label`. `access` is what has
+    /// to allow reading them.
+    pub fn with_folder(folder: PathBuf, label: String, access: Option<Box<dyn Access>>) -> Self {
+        let device = device::Device::new(folder, label, access);
+        Self::with(Playback::new(Arc::default()), Some(device))
+    }
+
+    /// What stands in the way of the music.
+    pub fn gate(&self) -> Gate {
+        self.device
+            .as_ref()
+            .map_or(Gate::Open, |d| d.gate(&self.playback.library))
+    }
+
+    /// Whether there is an audio stream, or one on its way.
+    pub fn has_audio_stream(&self) -> bool {
+        self.deck.is_open()
+    }
+
+    fn sync_sound(&mut self) {
+        if let Some(trouble) = self.deck.sync(&mut self.playback) {
+            self.notice = Some(trouble);
+            self.unsaid = true;
         }
     }
 
     fn advance(&mut self, ctx: &mut Context) {
         let before = self.clock.replace(ctx.time).unwrap_or(ctx.time);
-        self.playback.tick((ctx.time - before) as f32);
-        if self.playback.playing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        if let Some(device) = &mut self.device {
+            device.watch(ctx.time, ctx.input.focused);
+            if let Some(new) = device.scanned() {
+                self.art.load(ctx, new.library.liked(), new.pictures);
+                self.playback
+                    .set_library(Arc::new(new.library), &mut self.nav);
+                ctx.request_relayout();
+            }
+            if device.waiting() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else {
+            self.playback.tick((ctx.time - before) as f32);
         }
+        self.sync_sound();
     }
 
     /// At the first page there is nowhere left to go: a phone leaves the app
@@ -111,7 +180,8 @@ impl App for Rustify {
         ctx.theme.thick.blur = 28.0;
         ctx.theme.regular.blur = 21.0;
         ctx.theme.glass_tint = 0.22;
-        self.art.load(ctx);
+        let library = &self.playback.library;
+        self.art.load(ctx, library.liked(), art::pictures(library));
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
@@ -131,6 +201,22 @@ impl App for Rustify {
         }
         self.advance(ctx);
         self.screens(ctx);
+        // What was just tapped is heard without waiting for the next frame.
+        self.sync_sound();
+        self.show_notice(ctx);
+        if self.playback.playing {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    // With the window gone there are no frames, but the next song still has to start. This is
+    // for as long as the system lets the process run.
+    fn minimized_interval(&self) -> Option<Duration> {
+        (self.device.is_some() && self.playback.playing).then_some(Duration::from_millis(200))
+    }
+
+    fn minimized_update(&mut self) {
+        self.sync_sound();
     }
 }
 
@@ -147,7 +233,13 @@ pub fn options() -> Options {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rust_glass::AndroidApp) {
-    if let Err(e) = rust_glass::run_android(app, options(), Rustify::new()) {
+    let shared = platform::shared_storage(&app).unwrap_or_else(|| "/sdcard".into());
+    let ui = Rustify::with_folder(
+        shared.join("Music/Rustify"),
+        "Music/Rustify".into(),
+        Some(Box::new(platform::Phone(app.clone()))),
+    );
+    if let Err(e) = rust_glass::run_android(app, options(), ui) {
         eprintln!("rustify: {e}");
     }
 }

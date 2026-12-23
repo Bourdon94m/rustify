@@ -2,13 +2,13 @@
 
 use rust_glass::prelude::*;
 
-use super::{kind, name, nothing, songs};
+use super::{kind, nothing, songs};
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::{COLLECTIONS, TRACKS};
 
 impl Rustify {
     pub(super) fn detail(&mut self, ui: &mut Ui, n: usize) {
+        let library = self.playback.library.clone();
         let tracks = self.playback.tracks(n);
         // Upright, the cover sits over the name and the buttons. On its side they stand beside
         // it, so that the cover does not fill the screen.
@@ -35,18 +35,19 @@ impl Rustify {
         ui.painter().shadow(art, 18.0, 30.0, Color::black(0.45));
         self.art.paint(ui, art, n, 18.0);
 
-        text(ui, name_at, name(n), 26.0, Weight::Bold, WHITE);
-        let by = COLLECTIONS.get(n).map_or("The songs you liked", |c| c.by);
+        text(ui, name_at, library.name(n), 26.0, Weight::Bold, WHITE);
+        let by = library
+            .collections
+            .get(n)
+            .map_or("The songs you liked", |c| &c.by);
         text(ui, by_at, by, 15.0, Weight::Semibold, WHITE);
 
         // Facts on the left, shuffle and play on the right.
         let a = actions;
-        let minutes = tracks
-            .iter()
-            .map(|&t| TRACKS[t].seconds)
-            .sum::<u32>()
-            .div_ceil(60);
-        let facts = format!("{} · {} · {minutes} min", kind(n), songs(tracks.len()));
+        let seconds: f32 = tracks.iter().map(|&t| library.tracks[t].seconds).sum();
+        let minutes = (seconds / 60.0).ceil() as u32;
+        let count = songs(tracks.len());
+        let facts = format!("{} · {count} · {minutes} min", kind(&library, n));
         text(
             ui,
             sub(a, 0.0, 0.0, a.width() - 130.0, 64.0),

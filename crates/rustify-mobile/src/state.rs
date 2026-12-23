@@ -1,11 +1,10 @@
-//! What the app knows: where the listener is and what plays. No drawing here.
-//!
-//! **Playback is simulated.** Nothing is decoded and no sound comes out: a clock moves the
-//! position, so that the interface behaves as it will once audio is there.
+//! What the app knows: where the listener is and what plays. No drawing and no sound here:
+//! [`crate::deck`] makes a real file heard, and moves made-up music on by the clock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
-use crate::sample::{LIKED, TRACKS};
+use crate::library::Library;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
@@ -41,6 +40,12 @@ impl Nav {
         }
         self.tab = tab;
     }
+    /// Moves the open pages to their places in another library. Pages that are gone close.
+    fn remap(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        for stack in &mut self.stacks {
+            *stack = stack.iter().filter_map(|&n| map(n)).collect();
+        }
+    }
     /// One step back. Returns `false` when there is nowhere left to go.
     pub fn back(&mut self) -> bool {
         if self.queue {
@@ -68,8 +73,9 @@ pub enum Repeat {
 /// Past this many seconds, "previous" restarts the song instead of leaving it.
 const RESTART_AFTER: f32 = 3.0;
 
-#[derive(Default)]
 pub struct Playback {
+    /// What the numbers below count in.
+    pub library: Arc<Library>,
     /// Track numbers in the order they play.
     pub queue: Vec<usize>,
     /// The same tracks in the order of their collection.
@@ -85,23 +91,84 @@ pub struct Playback {
     pub liked: BTreeSet<usize>,
     /// Collections played, newest first.
     pub recent: Vec<usize>,
+    /// The position was set by the listener or by the queue, so that the sound has to follow.
+    pub(crate) moved: bool,
     seed: u64,
 }
 
 impl Playback {
+    pub fn new(library: Arc<Library>) -> Self {
+        Self {
+            library,
+            queue: Vec::new(),
+            source: Vec::new(),
+            index: 0,
+            position: 0.0,
+            playing: false,
+            shuffle: false,
+            repeat: Repeat::Off,
+            context: 0,
+            liked: BTreeSet::new(),
+            recent: Vec::new(),
+            moved: false,
+            seed: 0,
+        }
+    }
+
+    /// Takes another reading of the music. What is still there stays liked, queued and playing;
+    /// files are matched by their path, collections by name and artist.
+    pub fn set_library(&mut self, new: Arc<Library>, nav: &mut Nav) {
+        let old = std::mem::replace(&mut self.library, new.clone());
+        let paths: HashMap<_, _> = new
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((t.path.as_ref()?, i)))
+            .collect();
+        let track = |t: usize| paths.get(old.tracks.get(t)?.path.as_ref()?).copied();
+        let collection = |n: usize| {
+            if n == old.liked() {
+                return Some(new.liked());
+            }
+            let c = old.collections.get(n)?;
+            new.collections
+                .iter()
+                .position(|d| (d.kind, &d.name, &d.by) == (c.kind, &c.name, &c.by))
+        };
+        let current = self.current().and_then(track);
+        self.queue = self.queue.iter().filter_map(|&t| track(t)).collect();
+        self.source = self.source.iter().filter_map(|&t| track(t)).collect();
+        self.liked = self.liked.iter().filter_map(|&t| track(t)).collect();
+        self.recent = self.recent.iter().filter_map(|&n| collection(n)).collect();
+        self.context = collection(self.context).unwrap_or(0);
+        if let Some(at) = current.and_then(|c| self.queue.iter().position(|&t| t == c)) {
+            self.index = at;
+        } else {
+            // The song is gone, and the queue with it.
+            self.queue.clear();
+            self.source.clear();
+            self.index = 0;
+            self.position = 0.0;
+            self.playing = false;
+            nav.player = false;
+            nav.queue = false;
+        }
+        nav.remap(collection);
+    }
+
     pub fn current(&self) -> Option<usize> {
         self.queue.get(self.index).copied()
     }
     pub fn duration(&self) -> f32 {
-        self.current().map_or(0.0, |t| TRACKS[t].seconds as f32)
+        self.current()
+            .map_or(0.0, |t| self.library.tracks[t].seconds)
     }
 
     /// The tracks of a collection, Liked Songs included.
     pub fn tracks(&self, collection: usize) -> Vec<usize> {
-        if collection == LIKED {
-            self.liked.iter().copied().collect()
-        } else {
-            crate::sample::COLLECTIONS[collection].tracks.to_vec()
+        match self.library.collections.get(collection) {
+            Some(c) => c.tracks.clone(),
+            None => self.liked.iter().copied().collect(),
         }
     }
 
@@ -118,7 +185,7 @@ impl Playback {
         if self.shuffle {
             self.mix();
         }
-        self.position = 0.0;
+        self.set_position(0.0);
         self.playing = true;
         self.recent.retain(|&c| c != collection);
         self.recent.insert(0, collection);
@@ -139,9 +206,14 @@ impl Playback {
         self.playing = !self.playing && self.current().is_some();
     }
 
+    fn set_position(&mut self, seconds: f32) {
+        self.position = seconds;
+        self.moved = true;
+    }
+
     fn jump(&mut self, index: usize) {
         self.index = index;
-        self.position = 0.0;
+        self.set_position(0.0);
     }
 
     /// Plays the `index`-th entry of the queue.
@@ -164,19 +236,33 @@ impl Playback {
 
     pub fn previous(&mut self) {
         if self.position > RESTART_AFTER {
-            self.position = 0.0;
+            self.set_position(0.0);
         } else if self.index > 0 {
             self.jump(self.index - 1);
         } else if self.repeat == Repeat::All && !self.queue.is_empty() {
             self.jump(self.queue.len() - 1);
         } else {
-            self.position = 0.0;
+            self.set_position(0.0);
         }
+    }
+
+    /// The current song played to its end.
+    pub fn finished(&mut self) {
+        if self.repeat == Repeat::One {
+            self.set_position(0.0);
+        } else {
+            self.next();
+        }
+    }
+
+    /// Stops where it is, as when the output is gone.
+    pub fn pause(&mut self) {
+        self.playing = false;
     }
 
     /// Moves to `fraction` of the current track.
     pub fn seek(&mut self, fraction: f32) {
-        self.position = fraction.clamp(0.0, 1.0) * self.duration();
+        self.set_position(fraction.clamp(0.0, 1.0) * self.duration());
     }
 
     /// Lets `seconds` of simulated time pass.
@@ -188,11 +274,7 @@ impl Playback {
                 break;
             }
             seconds -= left.max(0.001);
-            if self.repeat == Repeat::One {
-                self.position = 0.0;
-            } else {
-                self.next();
-            }
+            self.finished();
         }
     }
 
@@ -249,8 +331,12 @@ impl Playback {
 mod tests {
     use super::*;
 
+    fn sample() -> Playback {
+        Playback::new(Arc::new(Library::sample()))
+    }
+
     fn playing() -> Playback {
-        let mut p = Playback::default();
+        let mut p = sample();
         p.play(6, 0);
         p
     }
@@ -340,13 +426,14 @@ mod tests {
 
     #[test]
     fn liked_songs_are_a_list_of_their_own() {
-        let mut p = Playback::default();
-        p.play(LIKED, 0);
+        let mut p = sample();
+        let liked = p.library.liked();
+        p.play(liked, 0);
         assert!(p.current().is_none());
         p.toggle_like(7);
         p.toggle_like(3);
         p.toggle_like(9);
         p.toggle_like(9);
-        assert_eq!(p.tracks(LIKED), vec![3, 7]);
+        assert_eq!(p.tracks(liked), vec![3, 7]);
     }
 }

@@ -2,10 +2,10 @@
 
 use rust_glass::prelude::*;
 
-use super::{name, section, title};
+use super::{section, title};
 use crate::Rustify;
 use crate::kit::*;
-use crate::sample::{COLLECTIONS, Kind, LIKED};
+use crate::library::Kind;
 
 const FACETS: [&str; 3] = ["All", "Playlists", "Albums"];
 
@@ -18,31 +18,37 @@ impl Rustify {
             ui.ctx.request_relayout();
         }
         let facet = self.facet;
-        let wanted = move |n: usize| match facet {
-            1 => COLLECTIONS.get(n).is_none_or(|c| c.kind == Kind::Playlist),
-            2 => COLLECTIONS.get(n).is_some_and(|c| c.kind == Kind::Album),
+        let library = self.playback.library.clone();
+        let is = |n: usize, kind| library.collections.get(n).is_some_and(|c| c.kind == kind);
+        let wanted = |n: usize| match facet {
+            1 => !is(n, Kind::Album),
+            2 => is(n, Kind::Album),
             _ => true,
         };
         ui.space(12.0);
-        let shortcuts: Vec<usize> = [LIKED, 6, 2, 7, 5, 8, 0, 9, 3, 10, 1, 4]
+        let (liked, all) = (library.liked(), 0..library.collections.len());
+        let shortcuts: Vec<usize> = if library.real {
+            std::iter::once(liked).chain(all.clone()).collect()
+        } else {
+            vec![liked, 6, 2, 7, 5, 8, 0, 9, 3, 10, 1, 4]
+        };
+        let shortcuts: Vec<usize> = shortcuts
             .into_iter()
             .filter(|&n| wanted(n))
             .take(6)
             .collect();
         self.shortcuts(ui, &shortcuts);
 
-        let playlists: Vec<usize> = (0..COLLECTIONS.len())
-            .filter(|&n| COLLECTIONS[n].kind == Kind::Playlist)
-            .collect();
-        let albums: Vec<usize> = (0..COLLECTIONS.len())
-            .filter(|&n| COLLECTIONS[n].kind == Kind::Album)
-            .collect();
-        let recent: Vec<usize> = self.playback.recent.clone();
-        for (heading, cards) in [
-            ("Made for you", playlists),
-            ("New releases", albums),
-            ("Recently played", recent),
-        ] {
+        let albums: Vec<usize> = all.clone().filter(|&n| is(n, Kind::Album)).collect();
+        // Nobody picks music out of the listener's own files.
+        let shelves = if library.real {
+            [("Albums", albums), ("", Vec::new())]
+        } else {
+            let playlists = all.filter(|&n| is(n, Kind::Playlist)).collect();
+            [("Made for you", playlists), ("New releases", albums)]
+        };
+        let recent = ("Recently played", self.playback.recent.clone());
+        for (heading, cards) in shelves.into_iter().chain([recent]) {
             let cards: Vec<usize> = cards.into_iter().filter(|&n| wanted(n)).collect();
             if !cards.is_empty() {
                 section(ui, heading);
@@ -58,6 +64,7 @@ impl Rustify {
         let lines = list.len().div_ceil(2) as f32;
         let a = padded_row(ui, lines * (H + GAP) - GAP);
         let w = (a.width() - GAP) * 0.5;
+        let library = self.playback.library.clone();
         for (i, &n) in list.iter().enumerate() {
             let b = sub(
                 a,
@@ -66,7 +73,7 @@ impl Rustify {
                 w,
                 H,
             );
-            let (tapped, down) = tap(ui, ("shortcut", n), b, name(n));
+            let (tapped, down) = tap(ui, ("shortcut", n), b, library.name(n));
             plate(ui, b, 12.0, down);
             self.art
                 .paint(ui, sub(b, 5.0, 5.0, H - 10.0, H - 10.0), n, 8.0);
@@ -75,7 +82,7 @@ impl Rustify {
             wrapped(
                 ui,
                 label,
-                name(n),
+                library.name(n),
                 13.5,
                 Weight::Semibold,
                 if on { ACCENT } else { WHITE },
@@ -112,23 +119,27 @@ impl Rustify {
     }
 
     fn card(&mut self, ui: &mut Ui, n: usize, w: f32) {
+        let library = self.playback.library.clone();
         let a = ui.allocate(vec2(w, w + 50.0));
         if !a.intersects(&ui.clip) {
             return;
         }
-        let (tapped, down) = tap(ui, ("card", n), a, name(n));
+        let (tapped, down) = tap(ui, ("card", n), a, library.name(n));
         let art = sub(a, 0.0, 0.0, w, w);
         self.art.paint(ui, art.shrink(3.0 * down), n, 14.0);
         let on = self.playback.current().is_some() && self.playback.context == n;
         text(
             ui,
             sub(a, 2.0, w + 7.0, w - 4.0, 21.0),
-            name(n),
+            library.name(n),
             14.5,
             Weight::Semibold,
             if on { ACCENT } else { WHITE },
         );
-        let by = COLLECTIONS.get(n).map_or("Your favourites", |c| c.by);
+        let by = library
+            .collections
+            .get(n)
+            .map_or("Your favourites", |c| &c.by);
         text(
             ui,
             sub(a, 2.0, w + 29.0, w - 4.0, 19.0),

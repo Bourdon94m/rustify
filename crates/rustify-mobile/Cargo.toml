@@ -16,7 +16,14 @@ name = "rustify-mobile-preview"
 path = "src/main.rs"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rust-glass = { path = "../../vendor/rust-glass" }
+rustify-audio = { path = "../rustify-audio" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
 
 [dev-dependencies]
 png = "0.18"
+# Its silent output, so that tests keep time without being heard.
+rustify-audio = { path = "../rustify-audio", features = ["lab"] }
