@@ -359,6 +359,18 @@ impl Art {
         self.tracks.extend(new_track_arts);
     }
 
+    pub fn extend_single(&mut self, ctx: &mut Context, track_index: usize, pic: Picture) {
+        let pic_index = self.covers.len();
+        self.covers
+            .push(ctx.add_image(COVER as u32, COVER as u32, pic.cover));
+        self.walls
+            .push(ctx.add_image(WALL as u32, WALL as u32, pic.wall));
+        while self.tracks.len() <= track_index {
+            self.tracks.push(0);
+        }
+        self.tracks[track_index] = pic_index;
+    }
+
     /// Paints picture `n`, that of collection `n` or of [`Art::of`] a track, into `a`.
     pub fn paint(&self, ui: &mut Ui, a: Rect, n: usize, radius: f32) {
         let Some(&id) = self.covers.get(n) else { return };

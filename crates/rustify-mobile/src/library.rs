@@ -25,6 +25,8 @@ pub struct Track {
     pub genre: &'static str,
     /// Spotify track URI for online tracks.
     pub uri: Option<String>,
+    /// Cover art URL for online tracks.
+    pub art_url: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +214,7 @@ impl Library {
                 path: Some(r.path),
                 genre: "",
                 uri: None,
+                art_url: None,
             })
             .collect();
         Self {
@@ -234,6 +237,7 @@ impl Library {
                     path: None,
                     genre: sample::genre(t.album),
                     uri: None,
+                    art_url: None,
                 })
                 .collect(),
             collections: sample::COLLECTIONS

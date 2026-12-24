@@ -1,11 +1,11 @@
 //! What the app knows: where the listener is and what plays. No drawing and no sound here:
 //! [`crate::deck`] makes a real file heard, and moves made-up music on by the clock.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::library::Library;
+use crate::library::{Collection, Kind, Library, Track};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
@@ -125,13 +125,97 @@ impl Playback {
     /// files are matched by their path, collections by name and artist.
     pub fn set_library(&mut self, new: Arc<Library>, nav: &mut Nav) {
         let old = std::mem::replace(&mut self.library, new.clone());
+        // Carry over online tracks that the new library doesn't have.
+        let new_uris: HashSet<&str> = new
+            .tracks
+            .iter()
+            .filter_map(|t| t.uri.as_deref())
+            .collect();
+        let online_to_keep: Vec<_> = old
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.path.is_none()
+                    && t.uri
+                        .as_deref()
+                        .is_some_and(|u| !new_uris.contains(u))
+            })
+            .collect();
+        let new = if online_to_keep.is_empty() {
+            new
+        } else {
+            let base = new.tracks.len();
+            let col_index = new.collections.len();
+            let mut tracks: Vec<Track> = new
+                .tracks
+                .iter()
+                .map(|t| Track {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: t.album,
+                    seconds: t.seconds,
+                    path: t.path.clone(),
+                    genre: t.genre,
+                    uri: t.uri.clone(),
+                    art_url: t.art_url.clone(),
+                })
+                .collect();
+            for (_, t) in &online_to_keep {
+                tracks.push(Track {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: col_index,
+                    seconds: t.seconds,
+                    path: None,
+                    genre: "",
+                    uri: t.uri.clone(),
+                    art_url: t.art_url.clone(),
+                });
+            }
+            let mut collections: Vec<Collection> = new
+                .collections
+                .iter()
+                .map(|c| Collection {
+                    name: c.name.clone(),
+                    by: c.by.clone(),
+                    kind: c.kind,
+                    tracks: c.tracks.clone(),
+                })
+                .collect();
+            collections.push(Collection {
+                name: "Restored".into(),
+                by: format!("{} songs", online_to_keep.len()),
+                kind: Kind::Playlist,
+                tracks: (base..base + online_to_keep.len()).collect(),
+            });
+            Arc::new(Library {
+                tracks,
+                collections,
+                real: new.real,
+            })
+        };
+        self.library = new.clone();
         let paths: HashMap<_, _> = new
             .tracks
             .iter()
             .enumerate()
             .filter_map(|(i, t)| Some((t.path.as_ref()?, i)))
             .collect();
-        let track = |t: usize| paths.get(old.tracks.get(t)?.path.as_ref()?).copied();
+        let uris: HashMap<&str, usize> = new
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((t.uri.as_deref()?, i)))
+            .collect();
+        let track = |t: usize| {
+            let ot = old.tracks.get(t)?;
+            if let Some(p) = ot.path.as_ref() {
+                paths.get(p).copied()
+            } else {
+                ot.uri.as_deref().and_then(|u| uris.get(u).copied())
+            }
+        };
         let collection = |n: usize| {
             if n == old.liked() {
                 return Some(new.liked());

@@ -138,7 +138,12 @@ impl Rustify {
 
     /// The library that was waited for is here.
     pub(crate) fn restore_queue(&mut self) {
-        if self.playback.library.tracks.is_empty() {
+        let has_online = self
+            .keeper
+            .as_ref()
+            .and_then(|k| k.waiting.as_ref())
+            .is_some_and(|s| !s.online.is_empty());
+        if self.playback.library.tracks.is_empty() && !has_online {
             return;
         }
         if let Some(saved) = self.keeper.as_mut().and_then(|k| k.waiting.take()) {
@@ -225,9 +230,8 @@ impl Rustify {
         let track_id = track.path.clone().or_else(|| {
             track.uri.as_ref().map(|u| PathBuf::from(u.as_str()))
         });
-        let track_index = playback.current().unwrap_or(0);
         let online_cover = if is_online {
-            self.online_cover_bytes.get(&track_index).cloned()
+            track.uri.as_ref().and_then(|u| self.online_cover_bytes.get(u).cloned())
         } else {
             None
         };
