@@ -49,7 +49,7 @@ impl Rustify {
             }
         }
 
-        if self.home_loading {
+        if self.home_loading && self.home_thumbs.iter().all(|row| row.iter().all(|t| t.is_none())) {
             ui.space(24.0);
             let a = padded_row(ui, 24.0);
             text(ui, a, "Loading\u{2026}", 14.0, Weight::Regular, MUTED);

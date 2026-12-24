@@ -198,7 +198,41 @@ impl Rustify {
 
         // ── Account ────────────────────────────────────────────────
         settings_group(ui, "Account");
-        if let Some(streaming) = &self.streaming {
+        if let Some(profile) = &self.user_profile {
+            let a = padded_row(ui, 76.0);
+            plate(ui, a, 16.0, 0.0);
+            let inner = a.shrink2(vec2(14.0, 0.0));
+            let avatar_rect = sub(inner, 0.0, 10.0, 56.0, 56.0);
+            if let Some(img) = self.profile_avatar {
+                ui.painter().image(
+                    avatar_rect,
+                    Corner::Capsule,
+                    img,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                );
+            } else {
+                ui.painter().fill(avatar_rect, Corner::Capsule, Color::white(0.1));
+                ui.painter().icon(avatar_rect.center(), 28.0, Icon::User, MUTED);
+            }
+            text(
+                ui,
+                sub(inner, 70.0, 14.0, inner.width() - 74.0, 26.0),
+                &profile.display_name,
+                20.0,
+                Weight::Bold,
+                WHITE,
+            );
+            text(
+                ui,
+                sub(inner, 70.0, 42.0, inner.width() - 74.0, 20.0),
+                &profile.username,
+                14.0,
+                Weight::Regular,
+                MUTED,
+            );
+            ui.space(8.0);
+        } else if let Some(streaming) = &self.streaming {
             if let LoginState::LoggedIn { username } = streaming.login_state() {
                 let name = username.as_deref().unwrap_or("Spotify user");
                 let a = padded_row(ui, TOUCH);
