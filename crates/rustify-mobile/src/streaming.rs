@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 fn parse_retry_seconds(msg: &str) -> Option<u64> {
@@ -10,7 +10,7 @@ fn parse_retry_seconds(msg: &str) -> Option<u64> {
 
 use rustify_core::{
     ApiClient, AudioCache, AuthSession, Pathfinder, SpClient,
-    await_device_login, catalog, load_stored_session, lyrics,
+    actions, await_device_login, catalog, load_stored_session, lyrics,
 };
 
 #[derive(Clone)]
@@ -41,6 +41,7 @@ pub struct Streaming {
     state: Arc<Mutex<LoginState>>,
     session: Arc<Mutex<Option<Session>>>,
     cache: Option<AudioCache>,
+    img_cache_dir: PathBuf,
     retry_notice: Arc<Mutex<Option<String>>>,
 }
 
@@ -58,6 +59,8 @@ impl Streaming {
         let cache_dir = data_dir.join("rustify").join("audio-cache");
         let _ = std::fs::create_dir_all(&cache_dir);
         let cache = Some(AudioCache::new(cache_dir, 512 * 1024 * 1024));
+        let img_cache_dir = data_dir.join("rustify").join("img-cache");
+        let _ = std::fs::create_dir_all(&img_cache_dir);
         let state = Arc::new(Mutex::new(LoginState::LoggedOut));
         let session = Arc::new(Mutex::new(None));
         let retry_notice = Arc::new(Mutex::new(None));
@@ -66,10 +69,15 @@ impl Streaming {
             state,
             session,
             cache,
+            img_cache_dir,
             retry_notice,
         };
         streaming.try_restore();
         streaming
+    }
+
+    pub fn img_cache_dir(&self) -> &Path {
+        &self.img_cache_dir
     }
 
     pub fn take_retry_notice(&self) -> Option<String> {
@@ -344,6 +352,33 @@ impl Streaming {
                 unreachable!()
             })
             .map(|(_format, data)| data)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let url = url.to_owned();
+        self.rt
+            .block_on(async {
+                let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+                resp.bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| e.to_string())
+            })
+    }
+
+    pub fn load_profile(&self) -> Result<actions::UserProfile, String> {
+        let api = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.sp.api().clone());
+        let Some(api) = api else {
+            return Err("not logged in".into());
+        };
+        self.rt
+            .block_on(async { actions::load_profile(&api).await })
             .map_err(|e| e.to_string())
     }
 
