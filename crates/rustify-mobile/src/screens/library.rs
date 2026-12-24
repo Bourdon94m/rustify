@@ -78,8 +78,8 @@ impl Rustify {
 
             let art_rect = sub(a, PAD, 8.0, 60.0, 60.0);
             let round = if item.kind == LibraryKind::Artist { 30.0 } else { 10.0 };
-            if let Some(Some(img_id)) = self.library_thumbs.get(idx) {
-                ui.painter().image(art_rect, round, *img_id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+            if let Some(img_id) = item.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
+                ui.painter().image(art_rect, round, img_id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
             } else {
                 let placeholder_icon = match item.kind {
                     LibraryKind::Artist => Icon::User,

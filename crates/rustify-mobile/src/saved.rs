@@ -56,6 +56,7 @@ pub(crate) struct Saved {
     pub queue: Vec<String>,
     pub source: Vec<String>,
     pub liked: Vec<PathBuf>,
+    pub liked_uris: Vec<String>,
     pub online: Vec<OnlineEntry>,
 }
 
@@ -75,16 +76,20 @@ impl Saved {
                 })
                 .collect()
         };
-        let liked: Vec<usize> = playback.liked.iter().copied().collect();
+        let liked_indices: Vec<usize> = playback.liked.iter().copied().collect();
         let path_liked = |tracks: &[usize]| -> Vec<PathBuf> {
             tracks
                 .iter()
                 .filter_map(|&t| library.tracks.get(t)?.path.clone())
                 .collect()
         };
-        let mut liked = path_liked(&liked);
+        let mut liked = path_liked(&liked_indices);
         liked.extend(playback.absent.iter().cloned());
         liked.sort();
+        let liked_uris: Vec<String> = liked_indices
+            .iter()
+            .filter_map(|&t| library.tracks.get(t)?.uri.clone())
+            .collect();
         Self {
             shuffle: playback.shuffle,
             repeat: playback.repeat,
@@ -99,12 +104,14 @@ impl Saved {
             queue: idents(&playback.queue),
             source: idents(&playback.source),
             liked,
+            liked_uris,
             online: {
                 let mut seen = std::collections::HashSet::new();
                 playback
                     .queue
                     .iter()
                     .chain(playback.source.iter())
+                    .chain(playback.liked.iter())
                     .filter_map(|&t| {
                         let track = library.tracks.get(t)?;
                         let uri = track.uri.as_ref()?;
@@ -130,6 +137,7 @@ impl Saved {
         playback.shuffle = self.shuffle;
         playback.repeat = self.repeat;
         playback.absent = self.liked.iter().cloned().collect();
+        playback.liked_uris = self.liked_uris.iter().cloned().collect();
     }
 
     fn inject_online(&self, playback: &mut Playback) {
@@ -252,6 +260,11 @@ impl Saved {
             seconds
         };
         playback.restore(queue, found(&self.source), index, position);
+        for uri in &self.liked_uris {
+            if let Some(&t) = by_uri.get(uri.as_str()) {
+                playback.liked.insert(t);
+            }
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -294,6 +307,9 @@ impl Saved {
         }
         for p in &self.liked {
             out += &format!("liked\t{}\n", escape(&p.to_string_lossy()));
+        }
+        for uri in &self.liked_uris {
+            out += &format!("liked_uri\t{}\n", escape(uri));
         }
         for e in &self.online {
             out += &format!(
@@ -352,6 +368,7 @@ impl Saved {
             queue: Vec::new(),
             source: Vec::new(),
             liked: Vec::new(),
+            liked_uris: Vec::new(),
             online: Vec::new(),
         };
         for line in lines {
@@ -373,6 +390,7 @@ impl Saved {
                 "queue" => saved.queue.push(plain(value)),
                 "source" => saved.source.push(plain(value)),
                 "liked" => saved.liked.push(plain(value).into()),
+                "liked_uri" => saved.liked_uris.push(plain(value)),
                 "online" => {
                     let mut parts = value.split('\t');
                     let uri = plain(parts.next()?);

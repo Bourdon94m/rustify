@@ -1454,6 +1454,12 @@ impl Context {
         self.removed_images.push(id);
     }
 
+    /// Resets the image ID counter so new uploads start from 0, matching a fresh
+    /// renderer. Call after removing every image, before adding new ones.
+    pub fn reset_image_ids(&mut self) {
+        self.next_image = 1;
+    }
+
     /// Hides the window. The app keeps running; [`Self::show_window`] brings
     /// it back.
     pub fn hide_window(&mut self) {

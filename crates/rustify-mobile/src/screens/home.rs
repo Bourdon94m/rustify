@@ -49,7 +49,7 @@ impl Rustify {
             }
         }
 
-        if self.home_loading && self.home_thumbs.iter().all(|row| row.iter().all(|t| t.is_none())) {
+        if self.home_loading && !data.sections.iter().any(|s| s.cards.iter().any(|c| c.art.pick(640).and_then(|url| self.art_cache.get(&url)).is_some())) {
             ui.space(24.0);
             let a = padded_row(ui, 24.0);
             text(ui, a, "Loading\u{2026}", 14.0, Weight::Regular, MUTED);
@@ -75,8 +75,7 @@ impl Rustify {
             }
         }
 
-        // Request repaint while covers are loading.
-        if self.home_thumb_receiver.is_some() {
+        if self.art_cache.has_pending() {
             ui.ctx
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -152,7 +151,7 @@ impl Rustify {
             plate(ui, b, 12.0, down);
             // Cover art or color placeholder.
             let art_rect = sub(b, 5.0, 5.0, H - 10.0, H - 10.0);
-            if let Some(id) = self.home_thumbs.get(si).and_then(|row| row.get(ci)).copied().flatten()
+            if let Some(id) = card.art.pick(640).and_then(|url| self.art_cache.get(&url))
             {
                 if card.round {
                     ui.painter()
@@ -226,7 +225,7 @@ impl Rustify {
         let (tapped, down) = tap(ui, ("sp-card", si, ci), a, &card.title);
         let art_rect = sub(a, 0.0, 0.0, w, w).shrink(3.0 * down);
         let radius = if card.round { w * 0.5 } else { 14.0 };
-        if let Some(id) = self.home_thumbs.get(si).and_then(|row| row.get(ci)).copied().flatten() {
+        if let Some(id) = card.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
             ui.painter()
                 .image(art_rect, radius, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
         } else {
@@ -268,7 +267,7 @@ impl Rustify {
                     .map_or_else(String::new, |a| a.name.clone()),
                 seconds: track.duration_ms as f32 / 1000.0,
                 uri: track.uri.clone(),
-                art_url: track.art.pick(300),
+                art_url: track.art.pick(640),
                 cover: None,
             };
             self.play_online(ui.ctx, &[ot], 0);

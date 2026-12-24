@@ -274,7 +274,7 @@ impl Rustify {
         for (at, track) in tracks.iter().enumerate() {
             self.spotify_track_row(ui, &tracks, at, track, false);
         }
-        if self.detail_track_thumb_receiver.is_some() || self.spotify_detail_cover_receiver.is_some() {
+        if self.art_cache.has_pending() || self.spotify_detail_cover_receiver.is_some() {
             ui.ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -324,7 +324,7 @@ impl Rustify {
             self.artist_detail_shelf(ui, 1, &page.singles);
         }
 
-        if self.artist_shelf_thumb_receiver.is_some() || self.spotify_detail_cover_receiver.is_some() {
+        if self.art_cache.has_pending() || self.spotify_detail_cover_receiver.is_some() {
             ui.ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -367,7 +367,7 @@ impl Rustify {
         let (tapped, down) = tap(ui, ("artist-card", si, ci), a, &card.title);
         let art_rect = sub(a, 0.0, 0.0, w, w).shrink(3.0 * down);
         let radius = if card.round { w * 0.5 } else { 14.0 };
-        if let Some(id) = self.artist_shelf_thumbs.get(si).and_then(|row| row.get(ci)).copied().flatten() {
+        if let Some(id) = card.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
             ui.painter().image(art_rect, radius, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
         } else {
             let c = card.color.map_or(Color::white(0.10), |hex| Color::hex(hex));
@@ -396,7 +396,7 @@ impl Rustify {
             PAD + 34.0
         } else {
             let art = sub(a, PAD, 8.0, 46.0, 46.0);
-            if let Some(id) = self.detail_track_thumbs.get(at).copied().flatten() {
+            if let Some(id) = track.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
                 ui.painter().image(art, 8.0, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
             } else if let Some(id) = self.spotify_detail_cover {
                 ui.painter().image(art, 8.0, id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
@@ -420,8 +420,10 @@ impl Rustify {
 
     fn detail_tracks_with_covers(&self, tracks: &[catalog::Track]) -> Vec<OnlineTrack> {
         let mut out = Self::catalog_to_online(tracks);
-        for (i, t) in out.iter_mut().enumerate() {
-            t.cover = self.detail_track_bytes.get(i).and_then(|b| b.clone())
+        for t in out.iter_mut() {
+            t.cover = t.art_url.as_ref()
+                .and_then(|url| self.art_cache.get_bytes(url))
+                .cloned()
                 .or_else(|| self.spotify_detail_cover_bytes.clone());
         }
         out
@@ -437,7 +439,7 @@ impl Rustify {
                 album: t.album.as_ref().map_or_else(String::new, |a| a.name.clone()),
                 seconds: t.duration_ms as f32 / 1000.0,
                 uri: t.uri.clone(),
-                art_url: t.art.pick(300),
+                art_url: t.art.pick(640),
                 cover: None,
             })
             .collect()

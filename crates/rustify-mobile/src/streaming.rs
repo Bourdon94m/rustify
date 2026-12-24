@@ -382,6 +382,38 @@ impl Streaming {
             .map_err(|e| e.to_string())
     }
 
+    pub fn like_track(&self, uri: &str) {
+        let api = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.sp.api().clone());
+        let Some(api) = api else { return };
+        let uris = vec![uri.to_owned()];
+        self.rt.spawn(async move {
+            if let Err(e) = actions::like_tracks(&api, &uris).await {
+                eprintln!("rustify: like failed: {e}");
+            }
+        });
+    }
+
+    pub fn unlike_track(&self, uri: &str) {
+        let api = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.sp.api().clone());
+        let Some(api) = api else { return };
+        let uris = vec![uri.to_owned()];
+        self.rt.spawn(async move {
+            if let Err(e) = actions::unlike_tracks(&api, &uris).await {
+                eprintln!("rustify: unlike failed: {e}");
+            }
+        });
+    }
+
     pub fn load_lyrics(&self, track_uri: &str) -> Result<lyrics::Lyrics, String> {
         let api = self
             .session

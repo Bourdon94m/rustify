@@ -97,22 +97,29 @@ impl Rustify {
                     Weight::Regular,
                     MUTED,
                 );
-                let liked = self.playback.liked.contains(&t);
+                let liked = self.playback.is_liked(t);
                 let (color, label) = if liked {
                     (PINK, "Unlike")
                 } else {
                     (MUTED, "Like")
                 };
+                let beat = ui.ctx.animate_bool(
+                    Id::new("bar-heart-beat"),
+                    liked,
+                    Tuning::new(0.4, 0.55),
+                );
+                let heart_size = 22.0 * (1.0 + 0.25 * (beat - if liked { 1.0 } else { 0.0 }).abs());
                 if icon_button(
                     ui,
                     "like",
                     sub(a, a.width() - 104.0, 10.0, TOUCH, TOUCH),
                     Icon::Heart,
-                    22.0,
+                    heart_size,
                     color,
                     label,
                 ) {
                     self.playback.toggle_like(t);
+                    self.sync_like(t, ui.ctx.time);
                     ui.ctx.request_relayout();
                 }
                 let play = if self.playback.playing {

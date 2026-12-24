@@ -88,6 +88,63 @@ impl Rustify {
         centered(&mut ui, line, &notice, 14.0, Weight::Semibold, WHITE);
     }
 
+    pub(crate) fn show_like_toast(&mut self, ctx: &mut Context) {
+        let Some(since) = self.like_toast_at else { return };
+        let age = (ctx.time - since) as f32;
+        let duration = 2.0_f32;
+        if age > duration {
+            self.like_toast_at = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        let enter = (age / 0.25).min(1.0);
+        let exit = ((duration - age) / 0.3).min(1.0);
+        let alpha = enter * exit;
+        let slide = (1.0 - enter) * 20.0;
+        let screen = ctx.screen;
+        let text = &self.like_toast_text;
+        let liked = text.starts_with("Added");
+        let tw = ctx.measure(text, 14.0, Weight::Semibold).x;
+        let w = tw + 56.0;
+        let x = (screen.center().x - w * 0.5).round();
+        let bottom = screen.max.y - self.insets.bottom - 130.0;
+        let y = bottom + slide;
+        let a = rect(x, y, w, 44.0);
+        let id = Id::new("like-toast");
+        let layer = ctx.layer(id, Order::Toast);
+        let mut ui = Ui::new(ctx, layer, id, a);
+        ui.painter()
+            .shadow(a, Corner::Capsule, 14.0, Color::black(0.4 * alpha));
+        let bg = if liked {
+            Color::rgba(0.22, 0.09, 0.30, alpha)
+        } else {
+            Color::rgba(0.18, 0.16, 0.22, alpha)
+        };
+        ui.painter().fill(a, Corner::Capsule, bg);
+        let heart_color = if liked {
+            Color::rgba(0.96, 0.33, 0.56, alpha)
+        } else {
+            Color::rgba(0.6, 0.6, 0.6, alpha)
+        };
+        let icon_x = a.min.x + 18.0;
+        let icon_y = a.center().y;
+        let beat = if liked && age < 0.5 {
+            let t = age / 0.5;
+            let scale = 1.0 + 0.3 * (1.0 - (t * std::f32::consts::PI * 2.0).cos()) * (1.0 - t);
+            scale
+        } else {
+            1.0
+        };
+        ui.painter()
+            .icon(vec2(icon_x, icon_y), 18.0 * beat, Icon::Heart, heart_color);
+        let text_color = Color::rgba(1.0, 1.0, 1.0, alpha);
+        let line = Rect {
+            min: vec2(a.min.x + 40.0, a.min.y),
+            max: vec2(a.max.x - 16.0, a.max.y),
+        };
+        centered(&mut ui, line, text, 14.0, Weight::Semibold, text_color);
+    }
+
     fn pages(&mut self, ctx: &mut Context) {
         let page = self.nav.page();
         // The wallpaper is the artwork of what plays; a detail page brings its own.
@@ -233,7 +290,7 @@ impl Rustify {
             Weight::Regular,
             MUTED,
         );
-        let liked = self.playback.liked.contains(&t);
+        let liked = self.playback.is_liked(t);
         let (color, label) = if liked {
             (PINK, "Unlike")
         } else {
@@ -250,6 +307,7 @@ impl Rustify {
             label,
         ) {
             self.playback.toggle_like(t);
+            self.sync_like(t, ui.ctx.time);
             ui.ctx.request_relayout();
         } else if tapped {
             self.playback.play(collection, at);

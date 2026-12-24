@@ -92,6 +92,8 @@ pub struct Playback {
     /// The collection the queue came from.
     pub context: usize,
     pub liked: BTreeSet<usize>,
+    /// Spotify URIs of liked tracks, survives library rebuilds.
+    pub liked_uris: HashSet<String>,
     /// Liked files that are not in the library at the moment.
     pub(crate) absent: BTreeSet<PathBuf>,
     /// Collections played, newest first.
@@ -114,6 +116,7 @@ impl Playback {
             repeat: Repeat::Off,
             context: 0,
             liked: BTreeSet::new(),
+            liked_uris: HashSet::new(),
             absent: BTreeSet::new(),
             recent: Vec::new(),
             moved: false,
@@ -243,6 +246,13 @@ impl Playback {
                 }
                 None => {
                     self.absent.insert(path);
+                }
+            }
+        }
+        for (i, t) in self.library.tracks.iter().enumerate() {
+            if let Some(uri) = &t.uri {
+                if self.liked_uris.contains(uri) {
+                    self.liked.insert(i);
                 }
             }
         }
@@ -442,10 +452,34 @@ impl Playback {
         };
     }
 
-    pub fn toggle_like(&mut self, track: usize) {
-        if !self.liked.remove(&track) {
+    /// Toggles a track's liked state. Returns `Some((uri, now_liked))` when
+    /// the track has a Spotify URI so the caller can sync with the API.
+    pub fn toggle_like(&mut self, track: usize) -> Option<(String, bool)> {
+        let now_liked = !self.liked.remove(&track);
+        if now_liked {
             self.liked.insert(track);
         }
+        if let Some(uri) = self.library.tracks.get(track).and_then(|t| t.uri.clone()) {
+            if now_liked {
+                self.liked_uris.insert(uri.clone());
+            } else {
+                self.liked_uris.remove(&uri);
+            }
+            Some((uri, now_liked))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_liked(&self, track: usize) -> bool {
+        if self.liked.contains(&track) {
+            return true;
+        }
+        self.library
+            .tracks
+            .get(track)
+            .and_then(|t| t.uri.as_ref())
+            .is_some_and(|uri| self.liked_uris.contains(uri))
     }
 }
 

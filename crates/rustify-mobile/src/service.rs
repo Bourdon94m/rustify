@@ -95,6 +95,10 @@ pub(crate) fn run(android: AndroidApp) {
 struct Window(Arc<Mutex<Rustify>>, AndroidApp);
 
 impl App for Window {
+    fn host_window(&mut self, window: Arc<winit::window::Window>) {
+        lock(&self.0).host_window(window);
+    }
+
     fn setup(&mut self, ctx: &mut Context) {
         if let Some(waker) = ctx.waker() {
             let mut wakers = lock(&WAKERS);

@@ -52,17 +52,13 @@ impl Rustify {
                 self.online_results.clear();
                 self.online_query.clear();
                 self.online_changed = None;
-                for id in self.search_thumbs.drain(..).flatten() {
-                    ui.ctx.remove_image(id);
-                }
-                self.thumb_receiver = None;
                 ui.ctx.request_relayout();
             }
         }
         let query = self.query.clone();
         let now = ui.ctx.time;
         self.maybe_online_search(&query, now);
-        if self.online_searching || self.thumb_receiver.is_some() {
+        if self.online_searching || self.art_cache.has_pending() {
             ui.ctx
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -147,12 +143,13 @@ impl Rustify {
             .iter()
             .enumerate()
             .map(|(i, t)| {
+                let thumb = t.art_url.as_ref().and_then(|url| self.art_cache.get(url));
                 (
                     i,
                     t.title.clone(),
                     t.artist.clone(),
                     t.seconds,
-                    self.search_thumbs.get(i).copied().flatten(),
+                    thumb,
                 )
             })
             .collect();
@@ -250,11 +247,11 @@ impl Rustify {
             } else {
                 10.0
             };
-            if let Some(Some(img_id)) = self.recents_thumbs.get(idx) {
+            if let Some(img_id) = item.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
                 ui.painter().image(
                     art_rect,
                     round,
-                    *img_id,
+                    img_id,
                     rect(0.0, 0.0, 1.0, 1.0),
                     Color::WHITE,
                 );
@@ -334,13 +331,13 @@ impl Rustify {
             let b = b.shrink(2.0 * down);
             ui.painter()
                 .gradient(b, 18.0, color, color.lerp(INK, 0.6), vec2(0.6, 1.0));
-            if let Some(Some(img_id)) = self.browse_thumbs.get(i) {
+            if let Some(img_id) = card.art.pick(640).and_then(|url| self.art_cache.get(&url)) {
                 let art = Rect::from_min_size(b.max - vec2(62.0, 62.0), vec2(52.0, 52.0));
                 ui.painter().shadow(art, 8.0, 10.0, Color::black(0.35));
                 ui.painter().image(
                     art,
                     8.0,
-                    *img_id,
+                    img_id,
                     rect(0.0, 0.0, 1.0, 1.0),
                     Color::WHITE,
                 );

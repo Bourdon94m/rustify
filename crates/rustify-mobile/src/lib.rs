@@ -4,6 +4,7 @@
 //! made-up music and **playback is simulated**.
 
 mod art;
+mod art_cache;
 mod bars;
 mod deck;
 mod device;
@@ -112,10 +113,8 @@ pub struct Rustify {
     online_receiver: Option<Receiver<Result<Vec<OnlineTrack>, String>>>,
     /// When the search query last changed, so the request is debounced.
     online_changed: Option<f64>,
-    /// GPU thumbnails for the current online search results (same length as online_results).
-    search_thumbs: Vec<Option<ImageId>>,
-    /// Receives downloaded cover bytes: (index, bytes).
-    thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
+    /// URL-based art cache for all Spotify thumbnails (home, search, library, browse, recents, detail).
+    pub(crate) art_cache: art_cache::ArtCache,
     /// Spotify home data, loaded in background.
     spotify_home: Option<catalog::HomeData>,
     /// Background receiver for home data.
@@ -124,10 +123,6 @@ pub struct Rustify {
     home_loading: bool,
     /// Whether we already triggered the first home load after login.
     home_loaded_once: bool,
-    /// GPU thumbnails for Spotify home cards: [section][card].
-    home_thumbs: Vec<Vec<Option<ImageId>>>,
-    /// Receives downloaded home cover bytes: (section_idx, card_idx, bytes).
-    home_thumb_receiver: Option<Receiver<(usize, usize, Vec<u8>)>>,
     /// A Spotify entity detail page (album, playlist or artist).
     pub(crate) spotify_detail: Option<SpotifyDetail>,
     spotify_detail_receiver: Option<Receiver<Result<SpotifyDetail, String>>>,
@@ -136,33 +131,19 @@ pub struct Rustify {
     /// JPEG cover bytes for each online track, keyed by Spotify URI.
     online_cover_bytes: std::collections::HashMap<String, Vec<u8>>,
     spotify_detail_cover_receiver: Option<Receiver<Vec<u8>>>,
-    /// GPU thumbnails for artist detail shelves: [shelf][card].
-    artist_shelf_thumbs: Vec<Vec<Option<ImageId>>>,
-    artist_shelf_thumb_receiver: Option<Receiver<(usize, usize, Vec<u8>)>>,
-    /// GPU thumbnails for detail track rows (one per track).
-    pub(crate) detail_track_thumbs: Vec<Option<ImageId>>,
-    /// Raw cover bytes for detail tracks, used when starting playback.
-    pub(crate) detail_track_bytes: Vec<Option<Vec<u8>>>,
-    detail_track_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) spotify_library: Option<catalog::LibraryV3>,
     pub(crate) library_loading: bool,
     library_loaded_once: bool,
     library_receiver: Option<Receiver<Result<catalog::LibraryV3, String>>>,
-    pub(crate) library_thumbs: Vec<Option<ImageId>>,
-    library_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) library_filter: usize,
     pub(crate) browse_cards: Option<Vec<catalog::BrowseCard>>,
     browse_loading: bool,
     browse_loaded_once: bool,
     browse_receiver: Option<Receiver<Result<Vec<catalog::BrowseCard>, String>>>,
-    pub(crate) browse_thumbs: Vec<Option<ImageId>>,
-    browse_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) recent_items: Option<catalog::RecentsPage>,
     recents_loading: bool,
     recents_loaded_once: bool,
     recents_receiver: Option<Receiver<Result<catalog::RecentsPage, String>>>,
-    pub(crate) recents_thumbs: Vec<Option<ImageId>>,
-    recents_thumb_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     restored_cover_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) user_profile: Option<rustify_core::actions::UserProfile>,
     pub(crate) profile_avatar: Option<ImageId>,
@@ -181,6 +162,8 @@ pub struct Rustify {
     pub(crate) eq_gains: [f32; 6],
     pub(crate) eq_preset: usize,
     pub(crate) eq_effect: usize,
+    like_toast_text: String,
+    like_toast_at: Option<f64>,
 }
 
 impl Default for Rustify {
@@ -216,44 +199,30 @@ impl Rustify {
             online_searching: false,
             online_receiver: None,
             online_changed: None,
-            search_thumbs: Vec::new(),
-            thumb_receiver: None,
+            art_cache: art_cache::ArtCache::new(),
             spotify_home: None,
             home_receiver: None,
             home_loading: false,
             home_loaded_once: false,
-            home_thumbs: Vec::new(),
-            home_thumb_receiver: None,
             spotify_detail: None,
             spotify_detail_receiver: None,
             spotify_detail_cover: None,
             spotify_detail_cover_bytes: None,
             online_cover_bytes: std::collections::HashMap::new(),
             spotify_detail_cover_receiver: None,
-            artist_shelf_thumbs: Vec::new(),
-            artist_shelf_thumb_receiver: None,
-            detail_track_thumbs: Vec::new(),
-            detail_track_bytes: Vec::new(),
-            detail_track_thumb_receiver: None,
             spotify_library: None,
             library_loading: false,
             library_loaded_once: false,
             library_receiver: None,
-            library_thumbs: Vec::new(),
-            library_thumb_receiver: None,
             library_filter: 0,
             browse_cards: None,
             browse_loading: false,
             browse_loaded_once: false,
             browse_receiver: None,
-            browse_thumbs: Vec::new(),
-            browse_thumb_receiver: None,
             recent_items: None,
             recents_loading: false,
             recents_loaded_once: false,
             recents_receiver: None,
-            recents_thumbs: Vec::new(),
-            recents_thumb_receiver: None,
             restored_cover_receiver: None,
             user_profile: None,
             profile_avatar: None,
@@ -272,6 +241,8 @@ impl Rustify {
             eq_gains: [0.0; 6],
             eq_preset: 0,
             eq_effect: 0,
+            like_toast_text: String::new(),
+            like_toast_at: None,
         }
     }
 
@@ -345,151 +316,57 @@ impl Rustify {
     }
 
     fn refresh_all_images(&mut self, ctx: &mut Context) {
-        eprintln!("[lifecycle] refresh_all_images: clearing all GPU images and reloading from cache");
+        log::info!("[lifecycle] refresh_all_images: home={}", self.spotify_home.is_some());
 
-        // Remove all old GPU images
-        for row in &self.home_thumbs {
-            for id in row.iter().flatten() {
-                ctx.remove_image(*id);
-            }
-        }
-        for id in self.search_thumbs.iter().flatten() { ctx.remove_image(*id); }
-        for id in self.library_thumbs.iter().flatten() { ctx.remove_image(*id); }
-        for id in self.browse_thumbs.iter().flatten() { ctx.remove_image(*id); }
-        for id in self.recents_thumbs.iter().flatten() { ctx.remove_image(*id); }
-        for row in &self.artist_shelf_thumbs {
-            for id in row.iter().flatten() { ctx.remove_image(*id); }
-        }
-        for id in self.detail_track_thumbs.iter().flatten() { ctx.remove_image(*id); }
+        self.art_cache.clear(ctx);
         if let Some(id) = self.spotify_detail_cover { ctx.remove_image(id); }
         if let Some(id) = self.profile_avatar { ctx.remove_image(id); }
-
-        // Reset all thumb slots to None
-        for row in &mut self.home_thumbs {
-            for slot in row.iter_mut() { *slot = None; }
-        }
-        for slot in &mut self.search_thumbs { *slot = None; }
-        for slot in &mut self.library_thumbs { *slot = None; }
-        for slot in &mut self.browse_thumbs { *slot = None; }
-        for slot in &mut self.recents_thumbs { *slot = None; }
-        for row in &mut self.artist_shelf_thumbs {
-            for slot in row.iter_mut() { *slot = None; }
-        }
-        for slot in &mut self.detail_track_thumbs { *slot = None; }
         self.spotify_detail_cover = None;
         self.profile_avatar = None;
-
-        // Drop any in-flight receivers (they carry stale data)
-        self.home_thumb_receiver = None;
-        self.thumb_receiver = None;
-        self.library_thumb_receiver = None;
-        self.browse_thumb_receiver = None;
-        self.recents_thumb_receiver = None;
-        self.artist_shelf_thumb_receiver = None;
-        self.detail_track_thumb_receiver = None;
         self.spotify_detail_cover_receiver = None;
 
-        // Reload home covers from disk cache
-        if self.spotify_home.is_some() {
-            self.load_cached_home(ctx);
-        }
+        let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
+        let visible = art_cache::VisibleData {
+            home: self.spotify_home.as_ref(),
+            search_results: &self.online_results,
+            library: self.spotify_library.as_ref(),
+            browse: self.browse_cards.as_ref(),
+            recents: self.recent_items.as_ref(),
+        };
+        self.art_cache.request_all_visible(&visible, cache_dir.clone());
 
-        // Reload search thumbs from online_cover_bytes
-        self.reload_search_thumbs(ctx);
-
-        // Reload library thumbs
-        if self.spotify_library.is_some() {
-            self.reload_library_thumbs(ctx);
-        }
-
-        // Reload browse thumbs
-        if self.browse_cards.is_some() {
-            self.reload_browse_thumbs(ctx);
-        }
-
-        // Reload recents thumbs
-        if self.recent_items.is_some() {
-            self.reload_recents_thumbs(ctx);
+        // Re-request detail page images.
+        if let Some(detail) = &self.spotify_detail {
+            let mut urls = Vec::new();
+            match detail {
+                SpotifyDetail::Artist(p) => {
+                    for card in &p.albums {
+                        if let Some(url) = card.art.pick(640) { urls.push(url); }
+                    }
+                    for card in &p.singles {
+                        if let Some(url) = card.art.pick(640) { urls.push(url); }
+                    }
+                    for t in &p.top_tracks {
+                        if let Some(url) = t.art.pick(640) { urls.push(url); }
+                    }
+                }
+                SpotifyDetail::Album(p) => {
+                    for t in &p.tracks {
+                        if let Some(url) = t.art.pick(640) { urls.push(url); }
+                    }
+                }
+                SpotifyDetail::Playlist(p) => {
+                    for t in &p.tracks {
+                        if let Some(url) = t.art.pick(640) { urls.push(url); }
+                    }
+                }
+            }
+            if !urls.is_empty() {
+                self.art_cache.request(urls, cache_dir);
+            }
         }
 
         ctx.request_relayout();
-    }
-
-    fn reload_search_thumbs(&mut self, ctx: &mut Context) {
-        let side = 200u32;
-        for (i, track) in self.online_results.iter().enumerate() {
-            if let Some(bytes) = self.online_cover_bytes.get(&track.uri) {
-                if let Ok(img) = image::load_from_memory(bytes) {
-                    let square = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).into_rgba8();
-                    if i < self.search_thumbs.len() {
-                        self.search_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
-                    }
-                }
-            }
-        }
-    }
-
-    fn reload_library_thumbs(&mut self, ctx: &mut Context) {
-        let data = self.spotify_library.as_ref().unwrap();
-        let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-        let urls: Vec<(usize, String)> = data.items.iter().enumerate()
-            .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
-            .collect();
-        let side = 200u32;
-        for (i, url) in &urls {
-            if let Some(cache_file) = cache_dir.as_ref().map(|d| d.join(img_cache_key(url))) {
-                if let Ok(bytes) = std::fs::read(&cache_file) {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let sq = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).into_rgba8();
-                        if *i < self.library_thumbs.len() {
-                            self.library_thumbs[*i] = Some(ctx.add_image(side, side, sq.into_raw()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn reload_browse_thumbs(&mut self, ctx: &mut Context) {
-        let data = self.browse_cards.as_ref().unwrap();
-        let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-        let urls: Vec<(usize, String)> = data.iter().enumerate()
-            .filter_map(|(i, card)| Some((i, card.art.pick(300)?)))
-            .collect();
-        let side = 200u32;
-        for (i, url) in &urls {
-            if let Some(cache_file) = cache_dir.as_ref().map(|d| d.join(img_cache_key(url))) {
-                if let Ok(bytes) = std::fs::read(&cache_file) {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let sq = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).into_rgba8();
-                        if *i < self.browse_thumbs.len() {
-                            self.browse_thumbs[*i] = Some(ctx.add_image(side, side, sq.into_raw()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn reload_recents_thumbs(&mut self, ctx: &mut Context) {
-        let data = self.recent_items.as_ref().unwrap();
-        let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-        let urls: Vec<(usize, String)> = data.items.iter().enumerate()
-            .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
-            .collect();
-        let side = 200u32;
-        for (i, url) in &urls {
-            if let Some(cache_file) = cache_dir.as_ref().map(|d| d.join(img_cache_key(url))) {
-                if let Ok(bytes) = std::fs::read(&cache_file) {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let sq = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).into_rgba8();
-                        if *i < self.recents_thumbs.len() {
-                            self.recents_thumbs[*i] = Some(ctx.add_image(side, side, sq.into_raw()));
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fn advance(&mut self, ctx: &mut Context) {
@@ -515,16 +392,13 @@ impl Rustify {
         self.poll_online_search(ctx);
         self.poll_restored_covers(ctx);
         self.poll_spotify_home(ctx);
-        self.poll_home_thumbs(ctx);
         self.poll_spotify_detail(ctx);
         self.poll_spotify_library(ctx);
-        self.poll_library_thumbs(ctx);
         self.poll_browse_cards(ctx);
-        self.poll_browse_thumbs(ctx);
         self.poll_recents(ctx);
-        self.poll_recents_thumbs(ctx);
         self.poll_lyrics(ctx);
         self.poll_profile(ctx);
+        self.art_cache.poll(ctx);
         // Trigger home, library, browse, recents and profile load on first login.
         if !self.home_loaded_once && !self.home_loading {
             if let Some(s) = &self.streaming {
@@ -591,46 +465,17 @@ impl Rustify {
     }
 
     /// Polls the online search receiver and stores results when they arrive.
-    pub(crate) fn poll_online_search(&mut self, ctx: &mut Context) {
+    pub(crate) fn poll_online_search(&mut self, _ctx: &mut Context) {
         if let Some(rx) = &self.online_receiver {
             match rx.try_recv() {
                 Ok(Ok(tracks)) => {
-                    for id in self.search_thumbs.drain(..).flatten() {
-                        ctx.remove_image(id);
-                    }
-                    self.search_thumbs = vec![None; tracks.len()];
-                    let urls: Vec<(usize, String)> = tracks
+                    let urls: Vec<String> = tracks
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, t)| Some((i, t.art_url.clone()?)))
+                        .filter_map(|t| t.art_url.clone())
                         .collect();
                     if !urls.is_empty() {
                         let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let rt = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .unwrap();
-                            for (i, url) in urls {
-                                let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                                if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                    let _ = tx.send((i, bytes));
-                                    continue;
-                                }
-                                if let Ok(bytes) = rt.block_on(async {
-                                    let resp = reqwest::get(&url).await?;
-                                    resp.bytes().await
-                                }) {
-                                    let bytes = bytes.to_vec();
-                                    if let Some(f) = &cache_file {
-                                        let _ = std::fs::write(f, &bytes);
-                                    }
-                                    let _ = tx.send((i, bytes));
-                                }
-                            }
-                        });
-                        self.thumb_receiver = Some(rx);
+                        self.art_cache.request(urls, cache_dir);
                     }
                     self.online_results = tracks;
                     self.online_searching = false;
@@ -638,10 +483,6 @@ impl Rustify {
                 }
                 Ok(Err(_)) => {
                     self.online_results.clear();
-                    for id in self.search_thumbs.drain(..).flatten() {
-                        ctx.remove_image(id);
-                    }
-                    self.thumb_receiver = None;
                     self.online_searching = false;
                     self.online_receiver = None;
                 }
@@ -652,105 +493,22 @@ impl Rustify {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        self.poll_thumbs(ctx);
-    }
-
-    fn poll_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.thumb_receiver else { return };
-        let side = 96_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((i, data)) => {
-                    if i < self.search_thumbs.len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.search_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
-                            if let Some(t) = self.online_results.get_mut(i) {
-                                t.cover = Some(data);
-                            }
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
-        }
     }
 
     fn load_cached_home(&mut self, ctx: &mut Context) {
-        let Some(s) = &self.streaming else { eprintln!("[home-cache] no streaming"); return };
+        let Some(s) = &self.streaming else { return };
         let path = s.img_cache_dir().join("home_data.json");
-        let Ok(json) = std::fs::read_to_string(&path) else { eprintln!("[home-cache] no home_data.json"); return };
-        let Ok(data) = serde_json::from_str::<catalog::HomeData>(&json) else { eprintln!("[home-cache] json parse fail"); return };
-        eprintln!("[home-cache] loaded {} sections", data.sections.len());
-        self.home_thumbs = data
-            .sections
-            .iter()
-            .map(|s| vec![None; s.cards.len()])
+        let Ok(json) = std::fs::read_to_string(&path) else { return };
+        let Ok(data) = serde_json::from_str::<catalog::HomeData>(&json) else { return };
+        log::info!("[home-cache] loaded {} sections", data.sections.len());
+        let urls: Vec<String> = data.sections.iter()
+            .flat_map(|s| s.cards.iter().filter_map(|c| c.art.pick(640)))
             .collect();
-        let mut urls: Vec<(usize, usize, String)> = data
-            .sections
-            .iter()
-            .enumerate()
-            .flat_map(|(si, section)| {
-                section.cards.iter().enumerate().filter_map(move |(ci, card)| {
-                    Some((si, ci, card.art.pick(300)?))
-                })
-            })
-            .collect();
-        eprintln!("[home-cache] {} urls to load", urls.len());
+        self.spotify_home = Some(data);
         if !urls.is_empty() {
             let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut need_network = Vec::new();
-                let mut cached = 0u32;
-                for (si, ci, url) in urls {
-                    let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                    if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                        let _ = tx.send((si, ci, bytes));
-                        cached += 1;
-                    } else {
-                        need_network.push((si, ci, url));
-                    }
-                }
-                eprintln!("[home-cache] disk: {} cached, {} need network", cached, need_network.len());
-                if !need_network.is_empty() {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap();
-                    for (si, ci, url) in need_network {
-                        let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                        if let Ok(bytes) = rt.block_on(async {
-                            let resp = reqwest::get(&url).await?;
-                            resp.bytes().await
-                        }) {
-                            let bytes = bytes.to_vec();
-                            if let Some(f) = &cache_file {
-                                let _ = std::fs::write(f, &bytes);
-                            }
-                            let _ = tx.send((si, ci, bytes));
-                        }
-                    }
-                }
-            });
-            self.home_thumb_receiver = Some(rx);
+            self.art_cache.request(urls, cache_dir);
         }
-        self.spotify_home = Some(data);
         ctx.request_relayout();
     }
 
@@ -776,55 +534,14 @@ impl Rustify {
         let Some(rx) = &self.home_receiver else { return };
         match rx.try_recv() {
             Ok(Ok(data)) => {
-                // Clear old thumbs and reload with fresh data.
-                for row in self.home_thumbs.drain(..) {
-                    for id in row.into_iter().flatten() {
-                        ctx.remove_image(id);
+                log::info!("[home-net] received {} sections", data.sections.len());
+                for (si, sec) in data.sections.iter().enumerate().take(5) {
+                    log::info!("[home-net] section[{si}] = {}", sec.title);
+                    for (ci, card) in sec.cards.iter().enumerate().take(4) {
+                        let url = card.art.pick(640).unwrap_or_default();
+                        let tail = &url[url.len().saturating_sub(30)..];
+                        log::info!("[home-net]   card[{ci}] title={} url=...{tail}", card.title);
                     }
-                }
-                self.home_thumb_receiver = None;
-                self.home_thumbs = data
-                    .sections
-                    .iter()
-                    .map(|s| vec![None; s.cards.len()])
-                    .collect();
-                let new_urls: Vec<(usize, usize, String)> = data
-                    .sections
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(si, section)| {
-                        section.cards.iter().enumerate().filter_map(move |(ci, card)| {
-                            Some((si, ci, card.art.pick(300)?))
-                        })
-                    })
-                    .collect();
-                if !new_urls.is_empty() {
-                    let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        for (si, ci, url) in new_urls {
-                            let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                            if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                let _ = tx.send((si, ci, bytes));
-                                continue;
-                            }
-                            if let Ok(bytes) = rt.block_on(async {
-                                let resp = reqwest::get(&url).await?;
-                                resp.bytes().await
-                            }) {
-                                let bytes = bytes.to_vec();
-                                if let Some(f) = &cache_file {
-                                    let _ = std::fs::write(f, &bytes);
-                                }
-                                let _ = tx.send((si, ci, bytes));
-                            }
-                        }
-                    });
-                    self.home_thumb_receiver = Some(rx);
                 }
                 if let Some(s) = &self.streaming {
                     let path = s.img_cache_dir().join("home_data.json");
@@ -832,7 +549,14 @@ impl Rustify {
                         let _ = std::fs::write(path, json);
                     }
                 }
+                let urls: Vec<String> = data.sections.iter()
+                    .flat_map(|s| s.cards.iter().filter_map(|c| c.art.pick(640)))
+                    .collect();
                 self.spotify_home = Some(data);
+                if !urls.is_empty() {
+                    let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
+                    self.art_cache.request(urls, cache_dir);
+                }
                 self.home_loading = false;
                 self.home_receiver = None;
                 ctx.request_relayout();
@@ -846,44 +570,6 @@ impl Rustify {
                 self.home_receiver = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-
-    /// Polls downloaded home cover images and uploads them to the GPU.
-    fn poll_home_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.home_thumb_receiver else { return };
-        let side = 200_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((si, ci, data)) => {
-                    if si < self.home_thumbs.len() && ci < self.home_thumbs[si].len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.home_thumbs[si][ci] =
-                                Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        } else {
-                            eprintln!("[home-thumbs] decode fail si={si} ci={ci} len={}", data.len());
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    eprintln!("[home-thumbs] channel done, loaded {} this frame, total filled: {}", count, self.home_thumbs.iter().flatten().filter(|t| t.is_some()).count());
-                    self.home_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            eprintln!("[home-thumbs] loaded {} this frame", count);
-            ctx.request_relayout();
         }
     }
 
@@ -906,44 +592,12 @@ impl Rustify {
         let Some(rx) = &self.library_receiver else { return };
         match rx.try_recv() {
             Ok(Ok(data)) => {
-                for id in self.library_thumbs.drain(..).flatten() {
-                    ctx.remove_image(id);
-                }
-                self.library_thumb_receiver = None;
-                self.library_thumbs = vec![None; data.items.len()];
-                let urls: Vec<(usize, String)> = data
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
+                let urls: Vec<String> = data.items.iter()
+                    .filter_map(|item| item.art.pick(640))
                     .collect();
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        for (i, url) in urls {
-                            let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                            if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                let _ = tx.send((i, bytes));
-                                continue;
-                            }
-                            if let Ok(bytes) = rt.block_on(async {
-                                let resp = reqwest::get(&url).await?;
-                                resp.bytes().await
-                            }) {
-                                let bytes = bytes.to_vec();
-                                if let Some(f) = &cache_file {
-                                    let _ = std::fs::write(f, &bytes);
-                                }
-                                let _ = tx.send((i, bytes));
-                            }
-                        }
-                    });
-                    self.library_thumb_receiver = Some(rx);
+                    self.art_cache.request(urls, cache_dir);
                 }
                 self.spotify_library = Some(data);
                 self.library_loading = false;
@@ -959,38 +613,6 @@ impl Rustify {
                 self.library_receiver = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-
-    fn poll_library_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.library_thumb_receiver else { return };
-        let side = 96_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((i, data)) => {
-                    if i < self.library_thumbs.len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.library_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.library_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
         }
     }
 
@@ -1013,43 +635,12 @@ impl Rustify {
         let Some(rx) = &self.browse_receiver else { return };
         match rx.try_recv() {
             Ok(Ok(cards)) => {
-                for id in self.browse_thumbs.drain(..).flatten() {
-                    ctx.remove_image(id);
-                }
-                self.browse_thumb_receiver = None;
-                self.browse_thumbs = vec![None; cards.len()];
-                let urls: Vec<(usize, String)> = cards
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, card)| Some((i, card.art.pick(300)?)))
+                let urls: Vec<String> = cards.iter()
+                    .filter_map(|card| card.art.pick(640))
                     .collect();
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        for (i, url) in urls {
-                            let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                            if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                let _ = tx.send((i, bytes));
-                                continue;
-                            }
-                            if let Ok(bytes) = rt.block_on(async {
-                                let resp = reqwest::get(&url).await?;
-                                resp.bytes().await
-                            }) {
-                                let bytes = bytes.to_vec();
-                                if let Some(f) = &cache_file {
-                                    let _ = std::fs::write(f, &bytes);
-                                }
-                                let _ = tx.send((i, bytes));
-                            }
-                        }
-                    });
-                    self.browse_thumb_receiver = Some(rx);
+                    self.art_cache.request(urls, cache_dir);
                 }
                 self.browse_cards = Some(cards);
                 self.browse_loading = false;
@@ -1065,38 +656,6 @@ impl Rustify {
                 self.browse_receiver = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-
-    fn poll_browse_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.browse_thumb_receiver else { return };
-        let side = 160_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((i, data)) => {
-                    if i < self.browse_thumbs.len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.browse_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.browse_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
         }
     }
 
@@ -1119,44 +678,12 @@ impl Rustify {
         let Some(rx) = &self.recents_receiver else { return };
         match rx.try_recv() {
             Ok(Ok(data)) => {
-                for id in self.recents_thumbs.drain(..).flatten() {
-                    ctx.remove_image(id);
-                }
-                self.recents_thumb_receiver = None;
-                self.recents_thumbs = vec![None; data.items.len()];
-                let urls: Vec<(usize, String)> = data
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| Some((i, item.art.pick(300)?)))
+                let urls: Vec<String> = data.items.iter()
+                    .filter_map(|item| item.art.pick(640))
                     .collect();
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        for (i, url) in urls {
-                            let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                            if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                let _ = tx.send((i, bytes));
-                                continue;
-                            }
-                            if let Ok(bytes) = rt.block_on(async {
-                                let resp = reqwest::get(&url).await?;
-                                resp.bytes().await
-                            }) {
-                                let bytes = bytes.to_vec();
-                                if let Some(f) = &cache_file {
-                                    let _ = std::fs::write(f, &bytes);
-                                }
-                                let _ = tx.send((i, bytes));
-                            }
-                        }
-                    });
-                    self.recents_thumb_receiver = Some(rx);
+                    self.art_cache.request(urls, cache_dir);
                 }
                 self.recent_items = Some(data);
                 self.recents_loading = false;
@@ -1172,38 +699,6 @@ impl Rustify {
                 self.recents_receiver = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-
-    fn poll_recents_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.recents_thumb_receiver else { return };
-        let side = 96_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((i, data)) => {
-                    if i < self.recents_thumbs.len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.recents_thumbs[i] = Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.recents_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
         }
     }
 
@@ -1405,6 +900,31 @@ impl Rustify {
         }
     }
 
+    pub(crate) fn sync_like(&mut self, track: usize, time: f64) {
+        let now_liked = self.playback.is_liked(track);
+        if now_liked {
+            self.like_toast_text = "Added to Liked Songs".into();
+        } else {
+            self.like_toast_text = "Removed from Liked Songs".into();
+        }
+        self.like_toast_at = Some(time);
+        if let Some(uri) = self
+            .playback
+            .library
+            .tracks
+            .get(track)
+            .and_then(|t| t.uri.as_ref())
+        {
+            if let Some(s) = &self.streaming {
+                if now_liked {
+                    s.like_track(uri);
+                } else {
+                    s.unlike_track(uri);
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_spotify_detail(&mut self, uri: &str) {
         if self.spotify_detail_receiver.is_some() {
             return;
@@ -1462,98 +982,34 @@ impl Rustify {
                         });
                         self.spotify_detail_cover_receiver = Some(rx);
                     }
-                    // Start downloading artist shelf thumbnails.
-                    if let SpotifyDetail::Artist(ref artist) = detail {
-                        for row in self.artist_shelf_thumbs.drain(..) {
-                            for id in row.into_iter().flatten() {
-                                ctx.remove_image(id);
+                    // Request artist shelf and track thumbnails via art_cache.
+                    let mut urls = Vec::new();
+                    match &detail {
+                        SpotifyDetail::Artist(artist) => {
+                            for card in &artist.albums {
+                                if let Some(url) = card.art.pick(640) { urls.push(url); }
+                            }
+                            for card in &artist.singles {
+                                if let Some(url) = card.art.pick(640) { urls.push(url); }
+                            }
+                            for t in &artist.top_tracks {
+                                if let Some(url) = t.art.pick(640) { urls.push(url); }
                             }
                         }
-                        let shelves: Vec<&[catalog::Card]> = vec![&artist.albums, &artist.singles];
-                        self.artist_shelf_thumbs = shelves.iter().map(|s| vec![None; s.len()]).collect();
-                        let urls: Vec<(usize, usize, String)> = shelves
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(si, cards)| {
-                                cards.iter().enumerate().filter_map(move |(ci, card)| {
-                                    Some((si, ci, card.art.pick(320)?))
-                                })
-                            })
-                            .collect();
-                        if !urls.is_empty() {
-                            let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .unwrap();
-                                for (si, ci, url) in urls {
-                                    let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                                    if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                        let _ = tx.send((si, ci, bytes));
-                                        continue;
-                                    }
-                                    if let Ok(bytes) = rt.block_on(async {
-                                        let resp = reqwest::get(&url).await?;
-                                        resp.bytes().await
-                                    }) {
-                                        let bytes = bytes.to_vec();
-                                        if let Some(f) = &cache_file {
-                                            let _ = std::fs::write(f, &bytes);
-                                        }
-                                        let _ = tx.send((si, ci, bytes));
-                                    }
-                                }
-                            });
-                            self.artist_shelf_thumb_receiver = Some(rx);
+                        SpotifyDetail::Album(p) => {
+                            for t in &p.tracks {
+                                if let Some(url) = t.art.pick(640) { urls.push(url); }
+                            }
+                        }
+                        SpotifyDetail::Playlist(p) => {
+                            for t in &p.tracks {
+                                if let Some(url) = t.art.pick(640) { urls.push(url); }
+                            }
                         }
                     }
-                    // Start downloading track thumbnails for album/playlist.
-                    let track_list: Option<&[catalog::Track]> = match &detail {
-                        SpotifyDetail::Album(p) => Some(&p.tracks),
-                        SpotifyDetail::Playlist(p) => Some(&p.tracks),
-                        SpotifyDetail::Artist(_) => None,
-                    };
-                    if let Some(tracks) = track_list {
-                        for id in self.detail_track_thumbs.drain(..).flatten() {
-                            ctx.remove_image(id);
-                        }
-                        self.detail_track_thumbs = vec![None; tracks.len()];
-                        self.detail_track_bytes = vec![None; tracks.len()];
-                        let urls: Vec<(usize, String)> = tracks
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, t)| Some((i, t.art.pick(300)?)))
-                            .collect();
-                        if !urls.is_empty() {
-                            let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .unwrap();
-                                for (i, url) in urls {
-                                    let cache_file = cache_dir.as_ref().map(|d| d.join(img_cache_key(&url)));
-                                    if let Some(bytes) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                                        let _ = tx.send((i, bytes));
-                                        continue;
-                                    }
-                                    if let Ok(bytes) = rt.block_on(async {
-                                        let resp = reqwest::get(&url).await?;
-                                        resp.bytes().await
-                                    }) {
-                                        let bytes = bytes.to_vec();
-                                        if let Some(f) = &cache_file {
-                                            let _ = std::fs::write(f, &bytes);
-                                        }
-                                        let _ = tx.send((i, bytes));
-                                    }
-                                }
-                            });
-                            self.detail_track_thumb_receiver = Some(rx);
-                        }
+                    if !urls.is_empty() {
+                        let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
+                        self.art_cache.request(urls, cache_dir);
                     }
                     self.spotify_detail = Some(detail);
                     self.spotify_detail_receiver = None;
@@ -1588,77 +1044,6 @@ impl Rustify {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-        }
-        self.poll_artist_shelf_thumbs(ctx);
-        self.poll_detail_track_thumbs(ctx);
-    }
-
-    fn poll_artist_shelf_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.artist_shelf_thumb_receiver else { return };
-        let side = 200_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((si, ci, data)) => {
-                    if si < self.artist_shelf_thumbs.len() && ci < self.artist_shelf_thumbs[si].len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.artist_shelf_thumbs[si][ci] =
-                                Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                            if count >= 8 { break; }
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.artist_shelf_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
-        }
-    }
-
-    fn poll_detail_track_thumbs(&mut self, ctx: &mut Context) {
-        let Some(rx) = &self.detail_track_thumb_receiver else { return };
-        let side = 96_u32;
-        let mut got = false;
-        let mut count = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok((i, data)) => {
-                    if i < self.detail_track_thumbs.len() {
-                        if let Ok(img) = image::load_from_memory(&data) {
-                            let square = img
-                                .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
-                                .into_rgba8();
-                            self.detail_track_thumbs[i] =
-                                Some(ctx.add_image(side, side, square.into_raw()));
-                            got = true;
-                            count += 1;
-                        }
-                        if i < self.detail_track_bytes.len() {
-                            self.detail_track_bytes[i] = Some(data);
-                        }
-                        if count >= 8 { break; }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.detail_track_thumb_receiver = None;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if got {
-            ctx.request_relayout();
         }
     }
 
@@ -1762,20 +1147,16 @@ impl Rustify {
         let base = self.art.picture_count();
         let mut pictures = Vec::new();
         let mut track_arts = Vec::new();
-        for (i, t) in tracks.iter().enumerate() {
-            if let Some(pic) = t.cover.as_deref().and_then(art::from_jpeg) {
+        for t in tracks.iter() {
+            let bytes = t.art_url.as_ref().and_then(|url| self.art_cache.get_bytes(url));
+            if let Some(pic) = bytes.and_then(|b| art::from_jpeg(b)) {
                 track_arts.push(base + pictures.len());
                 pictures.push(pic);
             } else {
                 track_arts.push(0);
             }
-            if let Some(bytes) = &t.cover {
+            if let Some(bytes) = bytes {
                 self.online_cover_bytes.insert(t.uri.clone(), bytes.clone());
-                if let Some(url) = &t.art_url {
-                    if let Some(s) = &self.streaming {
-                        let _ = std::fs::write(s.img_cache_dir().join(img_cache_key(url)), bytes);
-                    }
-                }
             }
         }
 
@@ -1797,17 +1178,6 @@ impl Rustify {
             }
             self.spotify_detail_cover_bytes = None;
             self.spotify_detail_cover_receiver = None;
-            for row in self.artist_shelf_thumbs.drain(..) {
-                for id in row.into_iter().flatten() {
-                    ctx.remove_image(id);
-                }
-            }
-            self.artist_shelf_thumb_receiver = None;
-            for id in self.detail_track_thumbs.drain(..).flatten() {
-                ctx.remove_image(id);
-            }
-            self.detail_track_bytes.clear();
-            self.detail_track_thumb_receiver = None;
             ctx.request_relayout();
             return;
         }
@@ -1824,7 +1194,7 @@ impl App for Rustify {
         self.window_created(&window);
         if cfg!(target_os = "android") {
             self.needs_image_refresh = true;
-            eprintln!("[lifecycle] host_window: scheduling image refresh on resume");
+            log::info!("[lifecycle] host_window: scheduling image refresh");
         }
     }
 
@@ -1866,6 +1236,7 @@ impl App for Rustify {
         // What was just tapped is heard without waiting for the next frame.
         self.sync_sound();
         self.show_notice(ctx);
+        self.show_like_toast(ctx);
         if self.playback.playing {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -1902,5 +1273,11 @@ pub fn options() -> Options {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rust_glass::AndroidApp) {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("rustify"),
+    );
     service::run(app);
 }
