@@ -84,7 +84,7 @@ impl Rustify {
                 let (open, _) = tap(ui, "open", a, "Open player");
                 self.art
                     .paint(ui, sub(a, 10.0, 9.0, 46.0, 46.0), self.art.of(t), 10.0);
-                let w = a.width() - 68.0 - 108.0;
+                let w = a.width() - 68.0 - 156.0;
                 text(
                     ui,
                     sub(a, 68.0, 11.0, w, 22.0),
@@ -116,7 +116,7 @@ impl Rustify {
                 if icon_button(
                     ui,
                     "like",
-                    sub(a, a.width() - 104.0, 10.0, TOUCH, TOUCH),
+                    sub(a, a.width() - 152.0, 10.0, TOUCH, TOUCH),
                     Icon::Heart,
                     heart_size,
                     color,
@@ -124,6 +124,23 @@ impl Rustify {
                 ) {
                     self.playback.toggle_like(t);
                     self.sync_like(t, ui.ctx.time);
+                    ui.ctx.request_relayout();
+                }
+                let has_external = self.deck.output().is_some()
+                    || self.audio_outputs.iter().any(|o| o.kind == crate::device::AudioOutputKind::Bluetooth);
+                let dev_color = if has_external { ACCENT } else { MUTED };
+                let dev_icon = if has_external { Icon::Headphones } else { Icon::Devices };
+                if icon_button(
+                    ui,
+                    "bar-devices",
+                    sub(a, a.width() - 104.0, 10.0, TOUCH, TOUCH),
+                    dev_icon,
+                    20.0,
+                    dev_color,
+                    "Audio output",
+                ) {
+                    self.refresh_audio_outputs();
+                    self.show_audio_outputs = true;
                     ui.ctx.request_relayout();
                 }
                 let play = if self.playback.playing {

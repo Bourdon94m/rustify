@@ -168,6 +168,10 @@ pub struct Rustify {
     like_toast_at: Option<f64>,
     /// The outputs found when the picker was last opened.
     audio_outputs: Vec<device::AudioOutput>,
+    /// Paired Bluetooth audio devices (connected or not).
+    paired_bluetooth: Vec<device::PairedBluetooth>,
+    /// Address of the BT device currently being connected, if any.
+    bt_connecting: Option<String>,
     show_audio_outputs: bool,
 }
 
@@ -251,6 +255,8 @@ impl Rustify {
             like_toast_text: String::new(),
             like_toast_at: None,
             audio_outputs: Vec::new(),
+            paired_bluetooth: Vec::new(),
+            bt_connecting: None,
             show_audio_outputs: false,
         }
     }
@@ -303,12 +309,22 @@ impl Rustify {
         #[cfg(target_os = "android")]
         {
             self.audio_outputs = service::audio_outputs();
+            self.paired_bluetooth = service::paired_bluetooth();
         }
         // A chosen device that is gone is forgotten.
         if let Some(chosen) = self.deck.output()
             && !self.audio_outputs.iter().any(|o| o.id == chosen)
         {
             self.deck.set_output(None);
+        }
+    }
+
+    /// Connects a paired Bluetooth device and refreshes the output list.
+    pub(crate) fn connect_bluetooth(&mut self, address: &str) {
+        self.bt_connecting = Some(address.to_owned());
+        #[cfg(target_os = "android")]
+        {
+            service::connect_bluetooth(address);
         }
     }
 
@@ -455,6 +471,7 @@ impl Rustify {
         self.poll_recents(ctx);
         self.poll_lyrics(ctx);
         self.poll_profile(ctx);
+
         self.art_cache.poll(ctx);
         // Trigger home, library, browse, recents and profile load on first login.
         if !self.home_loaded_once && !self.home_loading {
@@ -1341,6 +1358,24 @@ impl App for Rustify {
         self.show_like_toast(ctx);
         if self.playback.playing {
             ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        // Poll for BT connection completing.
+        if self.bt_connecting.is_some() {
+            #[cfg(target_os = "android")]
+            {
+                let outputs = service::audio_outputs();
+                let bt = service::paired_bluetooth();
+                let addr = self.bt_connecting.as_deref().unwrap_or("");
+                let now_connected = bt.iter().any(|b| b.address == addr && b.connected)
+                    || outputs.iter().any(|o| o.kind == device::AudioOutputKind::Bluetooth);
+                self.audio_outputs = outputs;
+                self.paired_bluetooth = bt;
+                if now_connected {
+                    self.bt_connecting = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
         }
         // Keep the frame loop alive while login or image loading is in progress,
         // or for a few frames after image refresh to fill all swapchain buffers.

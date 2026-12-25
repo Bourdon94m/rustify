@@ -16,7 +16,7 @@ use rust_glass::context::HostCommand;
 use rust_glass::prelude::*;
 use rust_glass::{AndroidApp, Waker};
 
-use crate::device::{AudioOutput, parse_audio_outputs};
+use crate::device::{AudioOutput, PairedBluetooth, parse_audio_outputs, parse_paired_bluetooth};
 use crate::session::{Command, Status};
 use crate::{Rustify, art, platform, saved};
 
@@ -265,6 +265,55 @@ pub(crate) fn audio_outputs() -> Vec<AudioOutput> {
         })
         .inspect_err(|e| eprintln!("rustify: cannot list the audio outputs: {e}"))
         .unwrap_or_default()
+}
+
+/// Paired Bluetooth audio devices. Empty when it cannot be asked.
+pub(crate) fn paired_bluetooth() -> Vec<PairedBluetooth> {
+    let Some(class) = SERVICE.get() else {
+        return Vec::new();
+    };
+    JavaVM::singleton()
+        .and_then(|vm| {
+            vm.attach_current_thread(|env| -> jni::errors::Result<Vec<PairedBluetooth>> {
+                let json = env
+                    .call_static_method(
+                        class,
+                        jni_str!("getPairedBluetoothDevices"),
+                        jni_sig!("()Ljava/lang/String;"),
+                        &[],
+                    )?
+                    .l()?;
+                let json = env.cast_local::<JString>(json)?.try_to_string(env)?;
+                Ok(parse_paired_bluetooth(&json))
+            })
+        })
+        .inspect_err(|e| log::warn!("cannot list paired Bluetooth: {e}"))
+        .unwrap_or_default()
+}
+
+/// Ask Android to connect a paired Bluetooth device.
+pub(crate) fn connect_bluetooth(address: &str) -> bool {
+    let Some(class) = SERVICE.get() else {
+        return false;
+    };
+    let address = address.to_owned();
+    JavaVM::singleton()
+        .and_then(|vm| {
+            vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+                let addr = env.new_string(&address)?;
+                let ok = env
+                    .call_static_method(
+                        class,
+                        jni_str!("connectBluetoothDevice"),
+                        jni_sig!("(Ljava/lang/String;)Z"),
+                        &[JValue::Object(&addr)],
+                    )?
+                    .z()?;
+                Ok(ok)
+            })
+        })
+        .inspect_err(|e| log::warn!("cannot connect Bluetooth: {e}"))
+        .unwrap_or(false)
 }
 
 /// `PlayerService.nativeCommand`. Only queues, so that the Java main thread never waits.

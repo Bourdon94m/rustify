@@ -26,6 +26,11 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -418,6 +423,24 @@ public final class PlayerService extends Service {
                     kind = "USB audio";
                     named = true;
                     break;
+                case AudioDeviceInfo.TYPE_HDMI:
+                case AudioDeviceInfo.TYPE_HDMI_ARC:
+                case AudioDeviceInfo.TYPE_HDMI_EARC:
+                    kind = "HDMI";
+                    named = true;
+                    break;
+                case AudioDeviceInfo.TYPE_DOCK:
+                case AudioDeviceInfo.TYPE_DOCK_ANALOG:
+                    kind = "Dock";
+                    named = true;
+                    break;
+                case AudioDeviceInfo.TYPE_AUX_LINE:
+                    kind = "Aux";
+                    break;
+                case AudioDeviceInfo.TYPE_HEARING_AID:
+                    kind = "Hearing aid";
+                    named = true;
+                    break;
                 default:
                     continue;
             }
@@ -432,5 +455,103 @@ public final class PlayerService extends Service {
             }
         }
         return outputs.toString();
+    }
+
+    /**
+     * Paired Bluetooth audio devices, as a JSON array of {"address", "name", "connected"}.
+     * Devices that do not support A2DP audio output are left out.
+     */
+    static String getPairedBluetoothDevices() {
+        JSONArray result = new JSONArray();
+        if (context == null) return result.toString();
+        if (!MainActivity.hasBluetoothConnect()) {
+            MainActivity.askBluetoothConnect();
+            return result.toString();
+        }
+        try {
+            BluetoothManager bm = context.getSystemService(BluetoothManager.class);
+            if (bm == null) return result.toString();
+            BluetoothAdapter adapter = bm.getAdapter();
+            if (adapter == null) return result.toString();
+
+            // Which devices are currently connected on A2DP.
+            java.util.Set<String> connectedAddresses = new java.util.HashSet<>();
+            int a2dp = adapter.getProfileConnectionState(BluetoothProfile.A2DP);
+            if (a2dp == BluetoothProfile.STATE_CONNECTED) {
+                AudioManager am = context.getSystemService(AudioManager.class);
+                if (am != null) {
+                    for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                        if (d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                                || d.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET
+                                || d.getType() == AudioDeviceInfo.TYPE_BLE_SPEAKER) {
+                            connectedAddresses.add(d.getAddress());
+                        }
+                    }
+                }
+            }
+
+            for (BluetoothDevice device : adapter.getBondedDevices()) {
+                int cls = device.getBluetoothClass() != null
+                        ? device.getBluetoothClass().getMajorDeviceClass() : 0;
+                // 0x0400 = AUDIO_VIDEO major class
+                if (cls != 0x0400) continue;
+                boolean connected = connectedAddresses.contains(device.getAddress());
+                result.put(new JSONObject()
+                        .put("address", device.getAddress())
+                        .put("name", device.getName() != null ? device.getName() : device.getAddress())
+                        .put("connected", connected));
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "Bluetooth permission denied", e);
+        } catch (JSONException e) {
+            Log.w(TAG, "cannot describe a Bluetooth device", e);
+        }
+        return result.toString();
+    }
+
+    private static BluetoothProfile a2dpProxy;
+
+    /**
+     * Ask Android to connect a paired Bluetooth device by address.
+     * Returns true if the connection was initiated.
+     */
+    static boolean connectBluetoothDevice(String address) {
+        if (context == null) return false;
+        try {
+            BluetoothManager bm = context.getSystemService(BluetoothManager.class);
+            if (bm == null) return false;
+            BluetoothAdapter adapter = bm.getAdapter();
+            if (adapter == null) return false;
+            BluetoothDevice device = adapter.getRemoteDevice(address);
+            adapter.getProfileProxy(context, new BluetoothProfile.ServiceListener() {
+                @Override
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                    try {
+                        java.lang.reflect.Method connect =
+                                proxy.getClass().getMethod("connect", BluetoothDevice.class);
+                        connect.invoke(proxy, device);
+                        Log.i(TAG, "BT A2DP connect initiated for " + address);
+                    } catch (Exception e) {
+                        Log.w(TAG, "BT connect reflective call failed", e);
+                        adapter.closeProfileProxy(profile, proxy);
+                        return;
+                    }
+                    // Keep proxy alive — close it after a delay so the connection can establish.
+                    a2dpProxy = proxy;
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        adapter.closeProfileProxy(BluetoothProfile.A2DP, proxy);
+                        a2dpProxy = null;
+                    }, 8000);
+                }
+                @Override
+                public void onServiceDisconnected(int profile) {
+                    a2dpProxy = null;
+                }
+            }, BluetoothProfile.A2DP);
+            return true;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Bluetooth permission denied", e);
+            return false;
+        }
     }
 }

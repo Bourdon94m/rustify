@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+
 fn parse_retry_seconds(msg: &str) -> Option<u64> {
     let i = msg.find("retry in ")? + 9;
     let rest = &msg[i..];
@@ -413,6 +414,7 @@ impl Streaming {
             }
         });
     }
+
 
     pub fn load_lyrics(&self, track_uri: &str) -> Result<lyrics::Lyrics, String> {
         let api = self

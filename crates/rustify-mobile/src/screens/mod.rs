@@ -54,8 +54,8 @@ impl Rustify {
         }
         if slide > 0.001 {
             self.player_screen(ctx, slide);
-            self.audio_output_sheet(ctx);
         }
+        self.audio_output_sheet(ctx);
     }
 
     /// What went wrong, for a few seconds under the status bar. The toasts of `rust-glass`

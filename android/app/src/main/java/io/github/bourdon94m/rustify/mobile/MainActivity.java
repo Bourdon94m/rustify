@@ -59,4 +59,22 @@ public final class MainActivity extends NativeActivity {
             front.requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 2);
         }
     }
+
+    /** Asks once for Bluetooth Connect, needed to list paired devices on Android 12+. */
+    static void askBluetoothConnect() {
+        if (front == null || Build.VERSION.SDK_INT < 31
+                || front.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                        == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        front.requestPermissions(new String[] {Manifest.permission.BLUETOOTH_CONNECT}, 3);
+    }
+
+    /** Whether Bluetooth Connect permission is granted. */
+    static boolean hasBluetoothConnect() {
+        if (front == null) return false;
+        if (Build.VERSION.SDK_INT < 31) return true;
+        return front.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+    }
 }

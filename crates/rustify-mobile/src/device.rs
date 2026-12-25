@@ -192,6 +192,10 @@ pub(crate) enum AudioOutputKind {
     Wired,
     Bluetooth,
     Usb,
+    Hdmi,
+    Dock,
+    Aux,
+    HearingAid,
 }
 
 /// Reads what `PlayerService.getAudioOutputs` answers. What is not understood is left out.
@@ -206,12 +210,42 @@ pub(crate) fn parse_audio_outputs(json: &str) -> Vec<AudioOutput> {
                 3 | 4 => AudioOutputKind::Wired,
                 8 | 26 | 27 => AudioOutputKind::Bluetooth,
                 11 | 22 => AudioOutputKind::Usb,
+                9 | 10 | 29 => AudioOutputKind::Hdmi,
+                13 | 14 => AudioOutputKind::Dock,
+                19 => AudioOutputKind::Aux,
+                23 => AudioOutputKind::HearingAid,
                 _ => return None,
             };
             Some(AudioOutput {
                 id: i32::try_from(v["id"].as_i64()?).ok()?,
                 name: v["name"].as_str()?.to_owned(),
                 kind,
+            })
+        })
+        .collect()
+}
+
+/// A Bluetooth device that is paired but may or may not be connected.
+#[derive(Clone, Debug)]
+pub(crate) struct PairedBluetooth {
+    pub address: String,
+    pub name: String,
+    pub connected: bool,
+}
+
+pub(crate) fn parse_paired_bluetooth(json: &str) -> Vec<PairedBluetooth> {
+    let Ok(arr) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = arr.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| {
+            Some(PairedBluetooth {
+                address: v["address"].as_str()?.to_owned(),
+                name: v["name"].as_str()?.to_owned(),
+                connected: v["connected"].as_bool().unwrap_or(false),
             })
         })
         .collect()
