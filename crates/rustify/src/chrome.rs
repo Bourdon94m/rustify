@@ -11,9 +11,11 @@ pub const OWN_FRAME: bool = !cfg!(target_os = "macos");
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{PtInRect, ScreenToClient},
     UI::{
         HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -37,6 +39,10 @@ pub fn show_minimized(w: &Window) {
             unsafe {
                 let _ = ShowWindow(HWND(raw.hwnd.get() as _), SW_SHOWMINNOACTIVE);
             }
+            // The window is as it should be, and winit has to know: it hides a window that it takes
+            // for a hidden one with every change, and does not hide it when asked to.
+            w.set_minimized(true);
+            w.set_visible(true);
             return;
         }
     }
@@ -70,6 +76,7 @@ pub fn native_frame(w: &Window, enabled: bool) {
             let hwnd = HWND(raw.hwnd.get() as _);
             unsafe {
                 if enabled {
+                    let _ = RemoveWindowSubclass(hwnd, Some(full_frame), 2);
                     let _ = SetWindowSubclass(hwnd, Some(test_frame), 1, 0);
                     // Windows 11 DWM rounds the borderless window corners.
                     let corner: i32 = 2; // DWMWCP_ROUND
@@ -81,6 +88,7 @@ pub fn native_frame(w: &Window, enabled: bool) {
                     );
                 } else {
                     let _ = RemoveWindowSubclass(hwnd, Some(test_frame), 1);
+                    let _ = SetWindowSubclass(hwnd, Some(full_frame), 2, 0);
                 }
             }
         }
@@ -148,6 +156,85 @@ fn title_bar(w: &Window, clear: bool, toolbar: bool) {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn native_frame(_w: &Window, _enabled: bool) {}
 
+/// winit keeps a maximized window inside the work area even in full screen, which leaves a black
+/// strip as tall as the taskbar. In full screen the page takes the whole window.
+#[cfg(windows)]
+unsafe extern "system" fn full_frame(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(full_frame), id);
+    }
+    if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        return LRESULT(0);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// Where the maximize button is, in pixels of the page.
+#[cfg(windows)]
+static MAXIMIZE: std::sync::Mutex<RECT> = std::sync::Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+
+/// The pointer is on that button.
+#[cfg(windows)]
+static ON_MAXIMIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Windows 11 offers its snap layouts over what the hit test calls the maximize button. The pointer
+/// is outside of the page there for Windows, so the page gets what happens on the button from here.
+/// Returns the answer to a message that goes no further.
+#[cfg(windows)]
+unsafe fn maximize_button(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const WM_MOUSELEAVE: u32 = 0x2a3;
+    let mut p = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+    let on = wp.0 == HTMAXBUTTON as usize;
+    let leave = || {
+        if ON_MAXIMIZE.swap(false, Relaxed) {
+            DefSubclassProc(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        }
+    };
+    match msg {
+        WM_NCHITTEST => {
+            let button = *MAXIMIZE.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = ScreenToClient(hwnd, &mut p).as_bool() && PtInRect(&button, p).as_bool();
+            return hit.then_some(LRESULT(HTMAXBUTTON as isize));
+        }
+        WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP if on => {
+            let _ = ScreenToClient(hwnd, &mut p);
+            let at = LPARAM((p.y << 16 | p.x & 0xffff) as isize);
+            // The left button is down in the message of a press.
+            let (inner, keys) = match msg {
+                WM_NCMOUSEMOVE => (WM_MOUSEMOVE, 0),
+                WM_NCLBUTTONUP => (WM_LBUTTONUP, 0),
+                _ => (WM_LBUTTONDOWN, 1),
+            };
+            let was = ON_MAXIMIZE.swap(true, Relaxed);
+            DefSubclassProc(hwnd, inner, WPARAM(keys), at);
+            if !was {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
+            }
+            // Windows would draw a button of its own for a press.
+            return (msg != WM_NCMOUSEMOVE).then_some(LRESULT(0));
+        }
+        WM_NCMOUSEMOVE | WM_NCMOUSELEAVE => leave(),
+        // The pointer has left the page for the button on it.
+        WM_MOUSELEAVE if ON_MAXIMIZE.load(Relaxed) => return Some(LRESULT(0)),
+        _ => {}
+    }
+    None
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn test_frame(
     hwnd: HWND,
@@ -160,6 +247,9 @@ unsafe extern "system" fn test_frame(
     if msg == WM_NCDESTROY {
         let _ = RemoveWindowSubclass(hwnd, Some(test_frame), id);
     }
+    if let Some(answer) = maximize_button(hwnd, msg, wp, lp) {
+        return answer;
+    }
     if msg == WM_NCHITTEST {
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_ok() {
@@ -168,21 +258,18 @@ unsafe extern "system" fn test_frame(
             let y = ((lp.0 >> 16) as i16 as i32 - r.top) as f32 / scale;
             let w = (r.right - r.left) as f32 / scale;
             let h = (r.bottom - r.top) as f32 / scale;
-            if !IsZoomed(hwnd).as_bool() {
-                let edge = match (x < 7., x > w - 7., y < 7., y > h - 7.) {
-                    (true, _, true, _) => Some(HTTOPLEFT),
-                    (true, _, _, true) => Some(HTBOTTOMLEFT),
-                    (_, true, true, _) => Some(HTTOPRIGHT),
-                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
-                    (true, _, _, _) => Some(HTLEFT),
-                    (_, true, _, _) => Some(HTRIGHT),
-                    (_, _, true, _) => Some(HTTOP),
-                    (_, _, _, true) => Some(HTBOTTOM),
-                    _ => None,
-                };
-                if let Some(code) = edge {
-                    return LRESULT(code as isize);
-                }
+            if let Zone::Edge(d) = zone(vec2(x, y), vec2(w, h), IsZoomed(hwnd).as_bool()) {
+                use ResizeDirection::*;
+                return LRESULT(match d {
+                    North => HTTOP,
+                    South => HTBOTTOM,
+                    West => HTLEFT,
+                    East => HTRIGHT,
+                    NorthWest => HTTOPLEFT,
+                    NorthEast => HTTOPRIGHT,
+                    SouthWest => HTBOTTOMLEFT,
+                    SouthEast => HTBOTTOMRIGHT,
+                } as isize);
             }
             let zoom = ZOOM.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.;
             if y < STRIP * zoom && x < w - CONTROLS * zoom {
@@ -302,6 +389,11 @@ fn frame(ui: &mut Ui, maximized: bool) -> Option<Action> {
     action
 }
 
+/// The place of a window button, from the left.
+fn button(screen: Rect, n: usize) -> Rect {
+    rect(screen.right() - 101. + n as f32 * 30., 8., 30., 26.)
+}
+
 /// Title and window buttons. `native` leaves moving and resizing to the
 /// system.
 pub fn strip(ctx: &mut Context, maximized: bool, native: bool) -> Option<Action> {
@@ -343,7 +435,7 @@ pub fn strip(ctx: &mut Context, maximized: bool, native: bool) -> Option<Action>
     .into_iter()
     .enumerate()
     {
-        let b = rect(bar.left() + 1. + n as f32 * 30., bar.top(), 30., bar.height());
+        let b = button(a, n);
         let (r, h) = hit(&mut ui, n, b, label);
         let d = press(&mut ui, &r);
         if r.hovered {
@@ -409,6 +501,14 @@ pub fn strip(ctx: &mut Context, maximized: bool, native: bool) -> Option<Action>
     action
 }
 
+/// The page has the place of the window controls to itself, as in the mini player.
+pub fn no_controls() {
+    #[cfg(windows)]
+    {
+        *MAXIMIZE.lock().unwrap_or_else(|e| e.into_inner()) = RECT::default();
+    }
+}
+
 /// Draws the window controls and carries out what they ask for.
 pub fn controls(ctx: &mut Context, w: &Window) {
     #[cfg(any(windows, target_os = "macos"))]
@@ -417,7 +517,15 @@ pub fn controls(ctx: &mut Context, w: &Window) {
         ZOOM.store((zoom * 100.).round() as u32, std::sync::atomic::Ordering::Relaxed);
     }
     if !OWN_FRAME || w.fullscreen().is_some() {
+        no_controls();
         return;
+    }
+    #[cfg(windows)]
+    {
+        let (b, k) = (button(ctx.screen, 1), ctx.pixels_per_point);
+        let px = |v: f32| (v * k).round() as i32;
+        *MAXIMIZE.lock().unwrap_or_else(|e| e.into_inner()) =
+            RECT { left: px(b.left()), top: px(b.top()), right: px(b.right()), bottom: px(b.bottom()) };
     }
     let Some(action) = strip(ctx, w.is_maximized(), cfg!(windows)) else {
         return;
@@ -602,6 +710,105 @@ mod tests {
             c.end_frame();
         }
         assert!(c.is_active(Id::new("menu-item")));
+    }
+
+    /// Only fails where a taskbar or a dock takes room from the work area.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens a temporary full screen Windows window, needs a run of its own"]
+    fn full_screen_covers_the_monitor_from_a_maximized_window() {
+        use rust_glass::winit::{
+            event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
+        };
+        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        let attrs = Window::default_attributes()
+            .with_title("Rustify full screen test")
+            .with_decorations(false);
+        #[allow(deprecated)]
+        let w = event_loop.create_window(attrs).unwrap();
+        native_frame(&w, true);
+        for maximized in [false, true] {
+            w.set_maximized(maximized);
+            let before = w.inner_size();
+            native_frame(&w, false);
+            w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            assert_eq!(w.inner_size(), w.current_monitor().unwrap().size(), "maximized: {maximized}");
+            native_frame(&w, true);
+            w.set_fullscreen(None);
+            assert_eq!((w.inner_size(), w.is_maximized()), (before, maximized));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens a temporary Windows window, needs a run of its own"]
+    fn a_window_started_minimized_can_be_restored_maximized_and_hidden() {
+        use rust_glass::winit::{
+            event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindowVisible, SendMessageW, SC_RESTORE, WM_SYSCOMMAND,
+        };
+        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        let attrs = Window::default_attributes()
+            .with_title("Rustify start test")
+            .with_visible(false)
+            .with_decorations(false);
+        #[allow(deprecated)]
+        let w = event_loop.create_window(attrs).unwrap();
+        native_frame(&w, true);
+        let RawWindowHandle::Win32(raw) = w.window_handle().unwrap().as_raw() else { unreachable!() };
+        let hwnd = HWND(raw.hwnd.get() as _);
+        let state = || unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool()) };
+
+        show_minimized(&w);
+        assert_eq!(state(), (true, true, false));
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd, "it does not take the focus");
+        // As a click on the taskbar does.
+        unsafe { SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None) };
+        assert_eq!(state(), (true, false, false));
+        w.set_maximized(true);
+        assert_eq!(state(), (true, false, true));
+        w.set_visible(false);
+        assert!(!state().0, "closed to the tray");
+        w.set_visible(true);
+        assert_eq!(state(), (true, false, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens a temporary Windows window, needs a run of its own"]
+    fn windows_knows_the_maximize_button() {
+        use rust_glass::winit::{
+            event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
+        };
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        #[allow(deprecated)]
+        let w = event_loop
+            .create_window(Window::default_attributes().with_title("Rustify button test").with_decorations(false))
+            .unwrap();
+        native_frame(&w, true);
+        let RawWindowHandle::Win32(raw) = w.window_handle().unwrap().as_raw() else { unreachable!() };
+        let hwnd = HWND(raw.hwnd.get() as _);
+        let mut ctx = Context::new();
+        for maximized in [false, true] {
+            w.set_maximized(maximized);
+            let (size, scale) = (w.inner_size(), w.scale_factor() as f32);
+            ctx.begin_frame(vec2(size.width as f32 / scale, size.height as f32 / scale), scale, 0., &[]);
+            controls(&mut ctx, &w);
+            ctx.end_frame();
+            let hit = |n: usize| unsafe {
+                let c = button(ctx.screen, n).center() * scale;
+                let mut p = POINT { x: c.x as i32, y: c.y as i32 };
+                assert!(ClientToScreen(hwnd, &mut p).as_bool());
+                let at = LPARAM((p.y << 16 | p.x & 0xffff) as isize);
+                SendMessageW(hwnd, WM_NCHITTEST, None, Some(at)).0 as u32
+            };
+            assert_eq!([hit(0), hit(1), hit(2)], [HTCLIENT, HTMAXBUTTON, HTCLIENT], "maximized: {maximized}");
+            no_controls();
+            assert_eq!(hit(1), HTCLIENT);
+        }
     }
 
     struct Demo(ImageId, bool);

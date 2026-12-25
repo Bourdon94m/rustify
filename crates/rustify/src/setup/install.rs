@@ -1,5 +1,5 @@
 use crate::i18n::{tf, tr};
-use crate::updater::{version_newer, CURRENT_VERSION};
+use crate::updater::{put_back, version_newer, CURRENT_VERSION};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -14,6 +14,8 @@ use windows::{
 use windows_registry::{Transaction, CURRENT_USER};
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Rustify";
+/// Whether Setup created the folder. One that was there before stays after an uninstall.
+const OWN_FOLDER: &str = "CreatedFolder";
 const TRAILER: &[u8; 16] = b"Rustify.Setup.v1";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -109,18 +111,38 @@ fn apartment() -> Result<Apartment> {
     Ok(Apartment)
 }
 
+fn link_target(path: &Path) -> Result<PathBuf> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
+        let mut buf = [0; 32768];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
+        let len = buf.iter().position(|&n| n == 0).unwrap_or(buf.len());
+        Ok(String::from_utf16(&buf[..len])?.into())
+    }
+}
+
+/// Takes the shortcut of a copy that is gone out of the way, and returns it for a failed setup.
+fn take_dead_link(path: &Path) -> Result<Option<Vec<u8>>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let target = link_target(path)?;
+    if target.exists() || !target.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Rustify.exe")) {
+        return Ok(None);
+    }
+    let link = fs::read(path)?;
+    fs::remove_file(path)?;
+    Ok(Some(link))
+}
+
 fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = link.cast()?;
         let name = HSTRING::from(path.as_os_str());
         if path.try_exists()? {
-            file.Load(&name, STGM_READ)?;
-            let mut buf = [0; 32768];
-            link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
-            let len = buf.iter().position(|&n| n == 0).unwrap_or(buf.len());
-            let path_text = String::from_utf16(&buf[..len])?;
-            let ours = same_target(Path::new(&path_text), exe);
+            let ours = same_target(&link_target(path)?, exe);
             if create && !ours {
                 return Err(
                     tr("A different Rustify shortcut already exists. Rename it first.").into(),
@@ -139,6 +161,17 @@ fn shortcut(path: &Path, exe: &Path, create: bool) -> Result<bool> {
             file.Save(&name, true)?;
         }
         Ok(create)
+    }
+}
+
+/// Deletes programs that an uninstall could not, because something held them for too long.
+fn clear_retired(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|n| n.strip_suffix(".uninstall"));
+        if id.is_some_and(|id| uuid::Uuid::try_parse(id).is_ok()) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -171,7 +204,10 @@ impl Locations {
             .create()
             .transaction(&txn)
             .open(&self.key)?;
-        let previous = key.get_string("InstallLocation").ok();
+        let registered = key.get_string("InstallLocation").ok();
+        // Its drive or folder is gone: nothing there can be replaced or uninstalled.
+        let lost = registered.as_ref().is_some_and(|old| Path::new(old) != dir && !Path::new(old).is_dir());
+        let previous = registered.filter(|_| !lost);
         if let Some(old) = &previous {
             if Path::new(old) != dir {
                 return Err(tr("Uninstall the existing copy before changing folders.").into());
@@ -184,6 +220,7 @@ impl Locations {
             }
         }
         let fresh = !dir.try_exists()?;
+        clear_retired(dir);
         if !fresh && previous.is_none() && fs::read_dir(dir)?.next().is_some() {
             return Err(tr("Choose an empty folder or create a new one.").into());
         }
@@ -194,7 +231,7 @@ impl Locations {
         let mut saved = false;
         let mut placed = false;
         let mut created = Vec::new();
-        let result = (|| -> Result<()> {
+        let mut result = (|| -> Result<()> {
             copy_payload(source, &stage)?;
             if previous.is_some() && exe.try_exists()? {
                 crate::instance::close_running(Some(&exe))
@@ -205,8 +242,11 @@ impl Locations {
             fs::rename(&stage, &exe)?;
             placed = true;
             for link in std::iter::once(&self.menu).chain(self.desktop.iter()) {
-                if shortcut(link, &exe, true)? {
-                    created.push(link);
+                if let Some(old) = if lost { take_dead_link(link)? } else { None } {
+                    created.push((link, Some(old)));
+                    shortcut(link, &exe, true)?;
+                } else if shortcut(link, &exe, true)? {
+                    created.push((link, None));
                 }
             }
             key.set_string("DisplayName", "Rustify")?;
@@ -222,20 +262,29 @@ impl Locations {
             key.set_u32("NoModify", 1)?;
             key.set_u32("NoRepair", 1)?;
             key.set_u32("DesktopShortcut", self.desktop.is_some() as u32)?;
+            if previous.is_none() {
+                key.set_u32(OWN_FOLDER, fresh as u32)?;
+            }
             drop(key);
             txn.commit()?;
             Ok(())
         })();
-        if result.is_err() {
-            for link in created {
-                let _ = fs::remove_file(link);
+        if let Err(e) = &result {
+            let error = e.to_string();
+            for (link, old) in created {
+                let _ = match old {
+                    Some(old) => fs::write(link, old),
+                    None => fs::remove_file(link),
+                };
             }
             let _ = fs::remove_file(stage);
             if placed {
                 let _ = fs::remove_file(&exe);
             }
             if saved {
-                let _ = fs::rename(&backup, &exe);
+                if let Err(lost) = put_back(&backup, &exe) {
+                    result = Err(format!("{error}. {lost}").into())
+                }
             }
             if fresh {
                 let _ = fs::remove_dir(dir);
@@ -298,26 +347,31 @@ fn remove_installed() -> Result<()> {
     if !installed(&exe) {
         return Err(tr("This copy is not the installed version.").into());
     }
-    let locations = Locations::user(desktop_selected())?;
+    // Setup may have failed to remove a shortcut on the desktop that is no longer wanted, so look
+    // there in any case. Only one that starts this copy is removed.
+    let locations = Locations::user(true).or_else(|_| Locations::user(false))?;
+    // Copies installed before this was noted keep the old behavior.
+    let own_folder = CURRENT_USER.open(KEY).and_then(|k| k.get_u32(OWN_FOLDER)).unwrap_or(1) != 0;
     let helper = folder(&FOLDERID_System)?.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let retired = exe.with_file_name(format!("{}.uninstall", uuid::Uuid::new_v4()));
+    // An open player would keep the file for as long as it runs.
+    crate::instance::close_running(Some(&exe)).map_err(io::Error::other)?;
     fs::rename(&exe, &retired)?;
-    if let Err(e) = crate::autostart::clear_for(&exe) {
-        fs::rename(&retired, &exe)?;
-        return Err(e.into());
-    }
     // The running image stays locked until this window exits. Pass paths as
-    // data, and remove only our renamed image and its now-empty directory.
+    // data, and remove only our renamed image and the directory Setup made, if it is empty now.
     let cleanup = Command::new(helper)
         .args(["-NoProfile", "-NonInteractive", "-Command", r#"
             Wait-Process -Id $env:RUSTIFY_PARENT -ErrorAction SilentlyContinue
-            for ($i=0; $i -lt 50; $i++) {
-                try { [IO.File]::Delete($env:RUSTIFY_RETIRED); break } catch { Start-Sleep -Milliseconds 200 }
+            for ($i=0; $i -lt 200; $i++) {
+                try { [IO.File]::Delete($env:RUSTIFY_RETIRED); break } catch { Start-Sleep -Milliseconds ([Math]::Min(200 + 50 * $i, 3000)) }
             }
-            try { [IO.Directory]::Delete([IO.Path]::GetDirectoryName($env:RUSTIFY_RETIRED), $false) } catch {}
+            if ($env:RUSTIFY_OWN_FOLDER -eq '1') {
+                try { [IO.Directory]::Delete([IO.Path]::GetDirectoryName($env:RUSTIFY_RETIRED), $false) } catch {}
+            }
         "#])
         .env("RUSTIFY_PARENT", std::process::id().to_string())
         .env("RUSTIFY_RETIRED", &retired)
+        .env("RUSTIFY_OWN_FOLDER", if own_folder { "1" } else { "0" })
         .current_dir(std::env::temp_dir())
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .spawn();
@@ -329,6 +383,8 @@ fn remove_installed() -> Result<()> {
         fs::rename(retired, exe)?;
         return Err(e.into());
     }
+    // Only now, as nothing is taken back any more. Windows passes over an entry without a program.
+    let _ = crate::autostart::clear_for(&exe);
     for path in std::iter::once(&locations.menu).chain(locations.desktop.iter()) {
         let _ = shortcut(path, &exe, false);
     }
@@ -360,11 +416,15 @@ mod tests {
             assert!(locations.install(&setup, &dir).is_err());
             assert_eq!(fs::read(&exe)?, b"unrelated");
             fs::remove_file(&exe)?;
+            let retired = dir.join(format!("{}.uninstall", uuid::Uuid::new_v4()));
+            fs::write(&retired, "left by an uninstall")?;
             locations.install(&setup, &dir)?;
+            assert!(!retired.exists());
             assert_eq!(fs::read(&exe)?, payload);
             assert!(locations.menu.is_file() && !desktop.exists());
             let key = CURRENT_USER.open(&locations.key)?;
             assert_eq!(key.get_string("DisplayVersion")?, CURRENT_VERSION);
+            assert_eq!(key.get_u32(OWN_FOLDER)?, 0, "the folder was there before");
             assert_eq!(
                 key.get_string("UninstallString")?,
                 format!("\"{}\" --uninstall", exe.display())
@@ -380,10 +440,32 @@ mod tests {
             fs::write(&setup, payload)?;
             locations.install(&setup, &dir)?;
             assert_eq!(fs::read(&exe)?, payload);
+            assert_eq!(CURRENT_USER.open(&locations.key)?.get_u32(OWN_FOLDER)?, 0, "a repair does not claim it");
             assert!(desktop.is_file());
+            {
+                let _apt = apartment()?;
+                shortcut(&desktop, &setup, false)?;
+                assert!(desktop.exists());
+            }
+
+            // Another folder is refused, until the drive with the old copy is gone.
+            let moved = tmp.join("Moved");
+            assert!(locations.install(&setup, &moved).is_err());
+            assert!(!moved.exists());
+            fs::rename(&dir, tmp.join("Unplugged"))?;
+            let before = fs::read(&locations.menu)?;
+            fs::write(&desktop, "foreign shortcut")?;
+            assert!(locations.install(&setup, &moved).is_err());
+            assert_eq!(fs::read(&locations.menu)?, before, "a failed setup changes nothing");
+            assert_eq!(fs::read(&desktop)?, b"foreign shortcut");
+            fs::remove_file(&desktop)?;
+            locations.install(&setup, &moved)?;
+            let exe = moved.join("Rustify.exe");
+            assert_eq!(fs::read(&exe)?, payload);
+            assert_eq!(CURRENT_USER.open(&locations.key)?.get_u32(OWN_FOLDER)?, 1);
+            assert_eq!(fs::read(tmp.join("Unplugged").join("Rustify.exe"))?, payload, "the old copy is left alone");
             let _apt = apartment()?;
-            shortcut(&desktop, &setup, false)?;
-            assert!(desktop.exists());
+            assert!(same_target(&link_target(&locations.menu)?, &exe));
             shortcut(&desktop, &exe, false)?;
             shortcut(&locations.menu, &exe, false)?;
             assert!(!desktop.exists() && !locations.menu.exists());

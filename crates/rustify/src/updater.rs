@@ -38,15 +38,19 @@ struct UpdateRelease {
     sha256: String,
 }
 
-fn parse_version(raw: &str) -> (u32, u32, u32) {
+/// Compares like semantic versions do: a final version comes after its previews, and numbers in
+/// their names before words.
+fn parse_version(raw: &str) -> ((u32, u32, u32), bool, Vec<(bool, u64, String)>) {
     let raw = raw.trim().trim_start_matches(['v', 'V']);
-    let core = raw.split(['-', '+']).next().unwrap_or("");
+    let raw = raw.split('+').next().unwrap_or("");
+    let (core, preview) = raw.split_once('-').map_or((raw, None), |(core, p)| (core, Some(p)));
     let mut parts = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+    let mut part = || parts.next().unwrap_or(0);
+    let names = preview.into_iter().flat_map(|p| p.split('.')).map(|name| match name.parse() {
+        Ok(n) => (false, n, String::new()),
+        Err(_) => (true, 0, name.to_string()),
+    });
+    ((part(), part(), part()), preview.is_none(), names.collect())
 }
 
 pub(super) fn version_newer(latest: &str, current: &str) -> bool {
@@ -328,6 +332,22 @@ fn finalize_update(_r: &UpdateRelease, _part: &Path) -> Result<(PathBuf, PathBuf
     Err(tr("Automatic updates aren't supported on this platform").into())
 }
 
+/// Moves a finished download next to the program, also from another disk. Nothing is left there when
+/// that fails, as on a full one.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn stage_file(part: &Path, stage: &Path) -> Result<(), String> {
+    if fs::rename(part, stage).is_ok() {
+        return Ok(());
+    }
+    let copied = fs::copy(part, stage).and_then(|_| fs::OpenOptions::new().write(true).open(stage)?.sync_all());
+    if let Err(e) = copied {
+        let _ = fs::remove_file(stage);
+        return Err(format!("stage update: {e}"));
+    }
+    let _ = fs::remove_file(part);
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf, bool), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
@@ -338,10 +358,7 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             .unwrap_or("Rustify.exe"),
         unique_suffix()
     ));
-    if fs::rename(part, &stage).is_err() {
-        fs::copy(part, &stage).map_err(|e| format!("stage update: {e}"))?;
-        let _ = fs::remove_file(part);
-    }
+    stage_file(part, &stage)?;
     Ok((stage, exe, false))
 }
 
@@ -372,10 +389,7 @@ fn finalize_update(_r: &UpdateRelease, part: &Path) -> Result<(PathBuf, PathBuf,
             .unwrap_or("Rustify"),
         unique_suffix()
     ));
-    if fs::rename(part, &stage).is_err() {
-        fs::copy(part, &stage).map_err(|e| format!("stage update: {e}"))?;
-        let _ = fs::remove_file(part);
-    }
+    stage_file(part, &stage)?;
     let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
     Ok((stage, target, user_desktop))
 }
@@ -397,7 +411,7 @@ fn sh_quote(path: &Path) -> String {
 }
 
 /// Swaps the app once this process has ended. The old app is only moved aside
-/// until the new one is in place, and comes back if that fails.
+/// until the new one has started, and comes back if that fails.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn mac_update_script(pid: u32, new_app: &Path, target: &Path, script_dir: &Path) -> String {
     let backup = target.with_extension(format!("{}.previous", unique_suffix()));
@@ -406,19 +420,26 @@ fn mac_update_script(pid: u32, new_app: &Path, target: &Path, script_dir: &Path)
 NEW={new}
 APP={app}
 OLD={old}
+OPENED=
 while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
 if [ -d "$NEW" ]; then
     mkdir -p "$(dirname "$APP")"
     if [ ! -e "$APP" ] || mv "$APP" "$OLD"; then
         if mv "$NEW" "$APP"; then
-            rm -rf "$OLD"
+            if open "$APP"; then
+                OPENED=1
+                rm -rf "$OLD"
+            fi
         else
             rm -rf "$APP"
-            [ ! -e "$OLD" ] || mv "$OLD" "$APP"
+        fi
+        if [ -e "$OLD" ]; then
+            rm -rf "$APP"
+            mv "$OLD" "$APP"
         fi
     fi
 fi
-open "$APP"
+[ -n "$OPENED" ] || open "$APP"
 rm -rf {dir}
 "#,
         new = sh_quote(new_app),
@@ -552,11 +573,53 @@ fn download_update(r: &UpdateRelease, progress: &DownloadProgress) -> Result<Sta
     }
 }
 
+/// A path for the `Exec` key of a desktop entry. A backslash is needed once for the quotes and once
+/// more for the value they are in.
+#[cfg(any(target_os = "linux", test))]
+fn exec_quoted(path: &str) -> String {
+    let mut out = String::from('"');
+    for c in path.chars() {
+        match c {
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '`' | '$' => out.extend(['\\', '\\', c]),
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// The desktop entry of the packages, or the user's own copy of it, starting the program at `exec`.
+#[cfg(any(target_os = "linux", test))]
+fn user_desktop(own: Option<&str>, exec: &str) -> String {
+    const PACKAGED: &str = include_str!("../../../packaging/linux/io.github.davidonchik.Rustify.desktop");
+    let mut out = String::new();
+    let mut main = false;
+    for line in own.unwrap_or(PACKAGED).lines() {
+        if line.starts_with('[') {
+            main = line.trim_end() == "[Desktop Entry]"
+        }
+        if main && line.starts_with("Exec=") {
+            out += &format!("Exec={exec}\n")
+        } else if !(main && line.starts_with("TryExec=")) {
+            out += &format!("{line}\n")
+        }
+    }
+    out
+}
+
+/// What updates wrote to `rustify.desktop` when the packages already had another name for it.
+#[cfg(any(target_os = "linux", test))]
+fn is_old_user_desktop(text: &str) -> bool {
+    let lines: Vec<_> = text.lines().collect();
+    lines.len() == 8 && lines[3] == "Comment=Independent Spotify client" && lines[4].starts_with("Exec=") && lines[5] == "Icon=rustify"
+}
+
 #[cfg(target_os = "linux")]
 fn write_user_desktop(exe: &Path) {
     let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
@@ -567,11 +630,17 @@ fn write_user_desktop(exe: &Path) {
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let exec = exe.to_string_lossy().replace('"', "\\\"");
-    let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Rustify\nComment=Independent Spotify client\nExec=\"{exec}\"\nIcon=rustify\nTerminal=false\nCategories=AudioVideo;Audio;Player;\n"
-    );
-    let _ = fs::write(dir.join("rustify.desktop"), text);
+    // The same name as in the packages: it stands in for that entry, also where it is pinned.
+    let path = dir.join(format!("{}.desktop", crate::APP_ID));
+    let own = fs::read_to_string(&path).ok();
+    if own.is_none() && path.exists() {
+        return;
+    }
+    let _ = fs::write(&path, user_desktop(own.as_deref(), &exec_quoted(&exe.to_string_lossy())));
+    let old = dir.join("rustify.desktop");
+    if fs::read_to_string(&old).is_ok_and(|text| is_old_user_desktop(&text)) {
+        let _ = fs::remove_file(old);
+    }
 }
 
 fn prune_previous() {
@@ -591,16 +660,30 @@ fn prune_backups(exe: &Path) {
         return;
     };
     let prefix = format!("{name}.");
+    // The names given by the updater and by Setup. Copies made by hand are called otherwise.
+    let ours = |id: &str| {
+        id.len() > 18 && id.bytes().all(|b| b.is_ascii_digit()) || uuid::Uuid::try_parse(id).is_ok()
+    };
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let file = entry.file_name();
         let Some(name) = file.to_str() else { continue };
-        if name.starts_with(&prefix) && name.ends_with(".previous") {
+        let id = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".previous"));
+        if id.is_some_and(ours) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+/// Puts the previous program back after a failed update. Where that fails as well, the error says
+/// where it is.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn put_back(backup: &Path, target: &Path) -> Result<(), String> {
+    fs::rename(backup, target)
+        .or_else(|_| fs::copy(backup, target).map(drop))
+        .map_err(|e| format!("The previous version is still in {}: {e}", backup.display()))
 }
 
 impl StagedUpdate {
@@ -612,6 +695,7 @@ impl StagedUpdate {
                 spawn,
                 user_desktop,
             } => {
+                let saved = target.exists();
                 let backup = target.with_file_name(format!(
                     "{}.{}.previous",
                     target
@@ -620,24 +704,22 @@ impl StagedUpdate {
                         .unwrap_or("Rustify"),
                     unique_suffix()
                 ));
-                if target.exists() {
+                let undo = |error: String| match put_back(&backup, target) {
+                    Err(lost) if saved => format!("{error}. {lost}"),
+                    _ => error,
+                };
+                if saved {
                     fs::rename(target, &backup).map_err(|e| format!("replace old version: {e}"))?;
                 }
                 if let Err(e) = fs::rename(stage, target) {
-                    if backup.exists() {
-                        let _ = fs::rename(&backup, target);
-                    }
-                    return Err(format!("install update: {e}"));
+                    return Err(undo(format!("install update: {e}")));
                 }
                 if let Err(e) = std::process::Command::new(spawn)
                     .arg("--replace-instance")
                     .spawn()
                 {
                     let _ = fs::remove_file(target);
-                    if backup.exists() {
-                        let _ = fs::rename(&backup, target);
-                    }
-                    return Err(format!("launch updated version: {e}"));
+                    return Err(undo(format!("launch updated version: {e}")));
                 }
                 #[cfg(target_os = "linux")]
                 if *user_desktop {
@@ -948,7 +1030,7 @@ impl Updater {
         let mut clicked_secondary = false;
         let downloading = self.transfer.is_some();
         let ready = self.ready.is_some();
-        let failed = self.failed.is_some();
+        let failed = self.failed.is_some().then(|| self.status.clone());
         let fraction = self
             .offer
             .as_ref()
@@ -1010,8 +1092,8 @@ impl Updater {
                         "Rustify {version}  ·  Download complete",
                         &[("version", &release.version)],
                     )
-                } else if failed {
-                    tr("Couldn’t download the update").to_string()
+                } else if let Some(problem) = &failed {
+                    problem.clone()
                 } else {
                     tf(
                         "Rustify {version}  ·  {size} MB",
@@ -1037,7 +1119,7 @@ impl Updater {
                     }
                 } else if ready {
                     tr("Update & Restart")
-                } else if failed {
+                } else if failed.is_some() {
                     tr("Try Again")
                 } else {
                     tr("Update Now")
@@ -1075,6 +1157,7 @@ impl Updater {
                     }
                     Err(e) => {
                         drop(staged);
+                        ctx.toast(Some(Icon::Warning), e.as_str());
                         self.failed = Some(e);
                         self.status = tr("Couldn’t install the update").into();
                     }
@@ -1111,7 +1194,7 @@ pub(super) fn update_primary(
     );
     let response = ui.interact(id, r, Sense::Click);
     if ui.enabled {
-        ui.ctx.focusable(id);
+        ui.focusable(id);
     }
     if let Some(n) = ui.access(id, Role::Button, r) {
         n.label(label);
@@ -1140,39 +1223,42 @@ pub(super) fn update_primary(
     }
     let body = r.shrink(press * 1.5);
     let theme = css::active();
+    let glass = !css::spotify();
     let op = theme.button_opacity.unwrap_or(1.0);
-    let fg = theme.button_active_color.unwrap_or(Color::WHITE).fade(op);
+    let fill = Color::hex(0x1a1a1a).lerp(WHITE, hover * (1. - t));
+    let border = Color::hex(0x727272).lerp(WHITE, hover);
+    let ink = ink_color();
+    let fg = if glass { text_color() } else { WHITE.lerp(ink, hover) }.fade(op);
     {
         let mut p = ui.painter();
         if t < 0.98 {
-            let default_base = Color::hex(0x4f95ff).lerp(Color::hex(0x6cb2ff), hover);
-            let default_bottom = Color::hex(0x2f70f2).lerp(Color::hex(0x4e92ff), hover);
-            let base = theme
-                .button_active_bg
-                .map(|c| c.lerp(Color::white(c.a), hover * 0.14))
-                .unwrap_or(default_base)
-                .fade(op);
-            let bottom = theme
-                .button_active_bg_bottom
-                .or(theme.button_active_bg)
-                .map(|c| c.lerp(Color::white(c.a), hover * 0.14))
-                .unwrap_or(default_bottom)
-                .fade(op);
-            let glow = theme
-                .button_active_bg
-                .unwrap_or(Color::hex(0x3f7dff))
-                .fade((0.28 + 0.12 * hover) * (1. - t) * op);
-            let border = theme
-                .button_border
-                .unwrap_or_else(|| Color::white(0.18 * (1. - t)))
-                .fade(op);
-            p.shadow(body, Corner::Capsule, 15., glow);
-            p.gradient(body, Corner::Capsule, base, bottom, vec2(0.15, 1.));
-            p.stroke(body, Corner::Capsule, 1., border);
+            if glass {
+                let accent = accent_color();
+                let top = accent
+                    .lerp(WHITE, 0.25 + 0.35 * hover)
+                    .fade(0.34 + 0.10 * hover);
+                let bottom = accent
+                    .lerp(WHITE, 0.10 + 0.25 * hover)
+                    .fade(0.16 + 0.06 * hover);
+                let rim = accent
+                    .lerp(WHITE, 0.35 + 0.45 * hover)
+                    .fade(0.50 + 0.20 * hover);
+                p.gradient(body, Corner::Capsule, top.fade(op), bottom.fade(op), vec2(0.2, 1.));
+                p.stroke(body, Corner::Capsule, 1.2, rim.fade(op));
+                p.stroke(body.shrink(1.2), Corner::Capsule, 0.8, Color::white(0.10 + 0.10 * hover).fade(op));
+            } else {
+                p.fill(body, Corner::Capsule, fill.fade(op));
+                p.stroke(body, Corner::Capsule, 1.2, border.fade(op));
+            }
         }
         if t > 0.01 {
-            let c = Color::white(t);
-            let track = Color::white(0.20 * t);
+            let c = if glass {
+                text_color()
+            } else {
+                WHITE.lerp(ink, hover * (1. - t))
+            }
+            .fade(op * t);
+            let track = c.fade(0.24);
             p.arc(a, 18., 3.4, 0., std::f32::consts::TAU, track, track);
             if downloading && progress == 0. && !paused {
                 p.arc(a, 18., 3.4, angle, 1.5, Color::TRANSPARENT, c);
@@ -1202,7 +1288,7 @@ pub(super) fn update_primary(
 pub(super) fn update_secondary(ui: &mut Ui, slot: Rect, label: &str) -> bool {
     let id = ui.make_id("update-secondary");
     let response = ui.interact(id, slot, Sense::Click);
-    ui.ctx.focusable(id);
+    ui.focusable(id);
     if let Some(n) = ui.access(id, Role::Button, slot) {
         n.label(label);
     }
@@ -1218,37 +1304,23 @@ pub(super) fn update_secondary(ui: &mut Ui, slot: Rect, label: &str) -> bool {
     let body = slot.shrink(press * 1.5);
     let theme = css::active();
     let op = theme.button_opacity.unwrap_or(1.0);
-    let base_top = theme
-        .button_bg
-        .unwrap_or_else(|| Color::white(0.13 + 0.07 * hover));
-    let base_bottom = theme
-        .button_bg_bottom
-        .or(theme.button_bg)
-        .unwrap_or_else(|| Color::white(0.085 + 0.06 * hover));
-    let (top, bottom) = if let Some(hov) = theme.button_hover_bg {
-        (base_top.lerp(hov, hover), base_bottom.lerp(hov, hover))
-    } else {
-        (base_top, base_bottom)
-    };
-    let border = theme
-        .button_border
-        .unwrap_or_else(|| Color::white(0.10 + 0.08 * hover))
-        .fade(op);
-    let fg = theme
-        .button_color
-        .unwrap_or_else(|| Color::WHITE.fade(0.94))
-        .fade(op);
     let mut p = ui.painter();
-    p.gradient(
-        body,
-        Corner::Capsule,
-        top.fade(op),
-        bottom.fade(op),
-        vec2(0.15, 1.),
-    );
-    p.stroke(body, Corner::Capsule, 1., border);
-    drop(p);
-    center(ui, body, label, 17., Weight::Bold, fg);
+    if css::spotify() {
+        let fill = Color::hex(0x1a1a1a).lerp(WHITE, hover);
+        let border = Color::hex(0x727272).lerp(WHITE, hover);
+        p.fill(body, Corner::Capsule, fill.fade(op));
+        p.stroke(body, Corner::Capsule, 1.2, border.fade(op));
+        drop(p);
+        center(ui, body, label, 17., Weight::Bold, WHITE.lerp(ink_color(), hover).fade(op));
+    } else {
+        let top = Color::white(0.10 + 0.10 * hover).fade(op);
+        let bottom = Color::white(0.04 + 0.06 * hover).fade(op);
+        let border = Color::white(0.20 + 0.22 * hover).fade(op);
+        p.gradient(body, Corner::Capsule, top, bottom, vec2(0.2, 1.));
+        p.stroke(body, Corner::Capsule, 1.2, border);
+        drop(p);
+        center(ui, body, label, 17., Weight::Bold, text_color().fade(op));
+    }
     ui.focus_ring(id, slot, Corner::Capsule);
     response.clicked()
 }
@@ -1263,6 +1335,23 @@ fn highlights() -> impl Iterator<Item = &'static str> {
         .filter_map(|line| line.strip_prefix("- "))
         .filter(|line| cfg!(windows) || !line.starts_with("Windows:"))
         .take(3)
+}
+
+/// Splits a `**Lead:** rest` bullet into a bold lead and wrapped body.
+fn highlight_parts(line: &str) -> (Option<&str>, &str) {
+    let Some(rest) = line.strip_prefix("**") else {
+        return (None, line);
+    };
+    let Some((lead, body)) = rest.split_once("**") else {
+        return (None, line);
+    };
+    let lead = lead.trim_end_matches(':').trim();
+    let body = body.trim_start_matches([':', ' ']);
+    if lead.is_empty() || body.is_empty() {
+        (None, line)
+    } else {
+        (Some(lead), body)
+    }
 }
 
 fn pending_news(dir: &Path, current: &str) -> bool {
@@ -1346,7 +1435,18 @@ impl News {
         let mut done = ctx.input.take_key(Key::Escape)
             || ctx.input.take_key(Key::Enter)
             || ctx.input.take_key(Key::Space);
-        welcome_panel("updated", screen, t, 0.)
+        let size = vec2(
+            (screen.width() - 48.).clamp(380., 620.),
+            (screen.height() - 48.).clamp(400., 660.),
+        );
+        let area = Rect::from_center_size(
+            screen.center() + vec2(0., 15. * (1. - t)),
+            size,
+        );
+        Panel::new("updated", area)
+            .corner(36.)
+            .padding(29.)
+            .presence(t)
             .order(Order::Popup)
             .show(ctx, |ui| {
                 let a = ui.available();
@@ -1357,23 +1457,66 @@ impl News {
                     t,
                     false,
                 );
-                let first = 201. - (highlights().count() as f32 - 1.) * 20.;
-                for (i, line) in highlights().enumerate() {
-                    let y = first + i as f32 * 40.;
-                    ui.painter()
-                        .icon(sub(a, 22., y, 24., 32.).center(), 17., Icon::Check, accent_color());
-                    text(
-                        ui,
-                        sub(a, 56., y, a.width() - 62., 32.),
-                        line,
-                        15.,
-                        Weight::Medium,
-                        WHITE,
-                    );
-                }
+                let list_top = 142.;
+                let footer = 58.;
+                let list_h = (a.height() - list_top - footer - 14.).max(60.);
+                let list = sub(a, 0., list_top, a.width(), list_h);
+                ui.in_rect("update-news", list, |ui| {
+                    ScrollArea::new()
+                        .id("update-news-scroll")
+                        .height(list_h)
+                        .fade(12., 20.)
+                        .show(ui, |ui| {
+                            ui.spacing = 0.;
+                            let w = ui.available_width();
+                            for (i, line) in highlights().enumerate() {
+                                if i > 0 {
+                                    ui.space(18.);
+                                }
+                                let (lead, body) = highlight_parts(line);
+                                let text_x = 42.;
+                                let text_w = (w - text_x - 16.).max(80.);
+                                let title_style = TextStyle::new(15.5).weight(Weight::Bold);
+                                let title = lead.map(|s| ui.layout_text(s, &title_style));
+                                let body_style = if lead.is_some() {
+                                    TextStyle::new(14.2).weight(Weight::Regular)
+                                } else {
+                                    TextStyle::new(14.8).weight(Weight::Medium)
+                                }
+                                .wrap(text_w)
+                                .leading(1.14);
+                                let body = ui.layout_text(body, &body_style);
+                                let title_h = title
+                                    .as_ref()
+                                    .map_or(0., |l| l.size.y + 4.);
+                                let row = ui.allocate(vec2(w, title_h + body.size.y));
+                                let icon_y = row.top()
+                                    + if title.is_some() { title_h * 0.5 } else { body.size.y * 0.5 };
+                                ui.painter().icon(
+                                    vec2(row.left() + 12., icon_y),
+                                    18.,
+                                    Icon::Check,
+                                    accent_color(),
+                                );
+                                if let Some(title) = &title {
+                                    ui.painter().text(
+                                        vec2(row.left() + text_x, row.top()),
+                                        title,
+                                        text_color(),
+                                    );
+                                }
+                                ui.painter().text(
+                                    vec2(row.left() + text_x, row.top() + title_h),
+                                    &body,
+                                    text_color().fade(if title.is_some() { 0.80 } else { 0.92 }),
+                                );
+                            }
+                            ui.space(6.);
+                        });
+                });
                 done |= update_primary(
                     ui,
-                    sub(a, 0., 306., a.width(), 58.),
+                    sub(a, 0., a.height() - footer, a.width(), footer),
                     tr("OK"),
                     false,
                     0.,
@@ -1427,7 +1570,18 @@ mod tests {
         assert!(version_newer("0.2.10", "0.2.9"));
         assert!(!version_newer("v0.2.0", "0.2.0"));
         assert!(!version_newer("0.1.9", "0.2.0"));
-        assert_eq!(parse_version("v1.2.3-beta"), (1, 2, 3));
+        assert_eq!(parse_version("v1.2.3-beta").0, (1, 2, 3));
+        // Every one is newer than those before it.
+        let order = [
+            "0.1.9", "0.2.0-1", "0.2.0-alpha", "v0.2.0-alpha.1", "0.2.0-alpha.2", "0.2.0-alpha.10", "0.2.0-beta.1",
+            "0.2.0-rc.1", "v0.2.0", "0.2.1-alpha.1",
+        ];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(version_newer(a, b), i > j, "{a} and {b}");
+            }
+        }
+        assert!(!version_newer("0.2.0+build.2", "0.2.0"));
     }
 
     #[test]
@@ -1467,13 +1621,88 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustify-backups-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let app = dir.join("Rustify.AppImage");
-        let old = dir.join("Rustify.AppImage.123.previous");
-        let foreign = dir.join("Editor.AppImage.123.previous");
-        for path in [&app, &old, &foreign] {
+        let id = unique_suffix();
+        let ours = [id.to_string(), uuid::Uuid::new_v4().to_string()].map(|id| dir.join(format!("Rustify.AppImage.{id}.previous")));
+        let foreign = [
+            format!("Editor.AppImage.{id}.previous"),
+            "Rustify.AppImage.before-upgrade.previous".into(),
+            "Rustify.AppImage.20261224.previous".into(),
+            "Rustify.AppImage.previous".into(),
+        ]
+        .map(|name| dir.join(name));
+        for path in ours.iter().chain(&foreign).chain([&app]) {
             fs::write(path, "x").unwrap();
         }
         prune_backups(&app);
-        assert!(app.exists() && !old.exists() && foreign.exists());
+        assert!(app.exists() && !ours.iter().any(|p| p.exists()));
+        assert!(foreign.iter().all(|p| p.exists()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_failed_update_leaves_the_program_or_says_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("rustify-undo-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let (target, stage) = (dir.join("Rustify.exe"), dir.join("new.update"));
+        let update = || StagedUpdate {
+            install: StagedInstall::ReplaceExe {
+                stage: stage.clone(),
+                target: target.clone(),
+                spawn: dir.join("missing"),
+                user_desktop: false,
+            },
+            cleanup: false,
+        };
+        fs::write(&target, "old").unwrap();
+        // Nothing to install, and then a new version that does not start.
+        for start in [false, true] {
+            if start {
+                fs::write(&stage, "new").unwrap();
+            }
+            let error = update().install().unwrap_err();
+            assert!(error.starts_with(if start { "launch" } else { "install" }), "{error}");
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing else is left");
+        }
+        // A folder in the way: the old version stays where it is, and the error names it.
+        let backup = dir.join("backup");
+        fs::rename(&target, &backup).unwrap();
+        fs::create_dir_all(target.join("full")).unwrap();
+        assert!(put_back(&backup, &target).unwrap_err().contains(&backup.display().to_string()));
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn special_characters_in_a_desktop_entry() {
+        assert_eq!(exec_quoted("/home/me/100% new/Rustify"), r#""/home/me/100%% new/Rustify""#);
+        assert_eq!(exec_quoted(r#"/a"b$c`d\e"#), r#""/a\\"b\\$c\\`d\\\\e""#);
+    }
+
+    #[test]
+    fn the_desktop_entry_of_an_update_replaces_the_packaged_one() {
+        let entry = user_desktop(None, "\"/home/me/Rustify\"");
+        assert!(entry.starts_with("[Desktop Entry]\n") && entry.contains("\nExec=\"/home/me/Rustify\"\n"), "{entry}");
+        assert!(entry.contains("\nIcon=io.github.davidonchik.Rustify\n") && !entry.contains("Exec=Rustify"));
+        let own = "[Desktop Entry]\nName=My music\nTryExec=Rustify\nExec=Rustify\nIcon=mine\n\n[Desktop Action Quit]\nExec=pkill Rustify\n";
+        assert_eq!(user_desktop(Some(own), "new"), "[Desktop Entry]\nName=My music\nExec=new\nIcon=mine\n\n[Desktop Action Quit]\nExec=pkill Rustify\n");
+
+        let old = "[Desktop Entry]\nType=Application\nName=Rustify\nComment=Independent Spotify client\nExec=\"/x\"\nIcon=rustify\nTerminal=false\nCategories=AudioVideo;Audio;Player;\n";
+        assert!(is_old_user_desktop(old));
+        assert!(!is_old_user_desktop(own) && !is_old_user_desktop(&entry) && !is_old_user_desktop(&old.replace("Icon=rustify", "Icon=mine")));
+    }
+
+    #[test]
+    fn an_update_that_cannot_be_copied_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("rustify-stage-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let [part, stage] = ["new.part", "Rustify.update"].map(|name| dir.join(name));
+        assert!(stage_file(&part, &stage).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::write(&part, "new").unwrap();
+        stage_file(&part, &stage).unwrap();
+        assert!(!part.exists() && fs::read(&stage).unwrap() == b"new");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1486,7 +1715,7 @@ mod tests {
     /// Runs the macOS helper with a stand-in for `open` and returns what is
     /// installed afterwards and how often it was opened.
     #[cfg(unix)]
-    fn run_mac_helper(new: bool, old: bool, block_move: bool) -> (Option<String>, bool, usize) {
+    fn run_mac_helper(new: bool, old: bool, block_move: bool, block_open: bool) -> (Option<String>, bool, usize) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("rustify it's-{}", unique_suffix()));
         let app = dir.join("Applications").join("Rustify.app");
@@ -1509,7 +1738,8 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         };
         let log = dir.join("opened");
-        tool("open", format!("#!/bin/sh\necho x >> {}\n", sh_quote(&log)));
+        let refuse = if block_open { "[ \"$(cat \"$1/version\")\" != new ]\n" } else { "" };
+        tool("open", format!("#!/bin/sh\necho x >> {}\n{refuse}", sh_quote(&log)));
         if block_move {
             // Moving the new app into place fails, everything else works.
             tool(
@@ -1540,10 +1770,12 @@ mod tests {
     #[test]
     fn mac_update_never_loses_the_installed_app() {
         let done = |v: &str| (Some(v.to_string()), true, 1);
-        assert_eq!(run_mac_helper(true, true, false), done("new"));
-        assert_eq!(run_mac_helper(true, false, false), done("new"));
+        assert_eq!(run_mac_helper(true, true, false, false), done("new"));
+        assert_eq!(run_mac_helper(true, false, false, false), done("new"));
         // The staged app is gone, or cannot be moved: the old one stays.
-        assert_eq!(run_mac_helper(false, true, false), done("old"));
-        assert_eq!(run_mac_helper(true, true, true), done("old"));
+        assert_eq!(run_mac_helper(false, true, false, false), done("old"));
+        assert_eq!(run_mac_helper(true, true, true, false), done("old"));
+        // The new one does not start: the old one is opened after it.
+        assert_eq!(run_mac_helper(true, true, false, true), (Some("old".into()), true, 2));
     }
 }

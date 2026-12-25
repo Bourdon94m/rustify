@@ -10,6 +10,7 @@ mod css;
 mod debug_info;
 mod dj;
 mod equalizer;
+mod glass;
 mod hotkeys;
 mod i18n;
 mod instance;
@@ -438,7 +439,7 @@ impl Rustify {
     fn apply_skin(&self, ctx: &mut Context) {
         let skin = self.skin().unwrap_or_default();
         css::set_skin(skin);
-        Look::of(skin).apply(ctx)
+        Look::of(skin, &Default::default()).apply(ctx)
     }
 }
 impl App for Rustify {
@@ -546,6 +547,8 @@ impl App for Rustify {
         }
         ctx.text.sans = "Spotify Mix UI".into();
         ctx.text.title = "Spotify Mix UI Title".into();
+        ctx.text.sans_cyrillic = "Spotify Mix UI Cyrillic".into();
+        ctx.text.title_cyrillic = "Spotify Mix UI Title Cyrillic".into();
         self.apply_skin(ctx);
         ctx.theme.reduce_motion = self.stored_reduce;
         ctx.quality = Quality::Reduced;
@@ -595,6 +598,7 @@ impl App for Rustify {
             }
             if self.mini.active() {
                 drew_mini = true;
+                d.apply_look(ctx);
                 if let Some(action) = d.mini_ui(ctx, self.glow.unwrap(), self.mini.lyrics_open()) {
                     if action == mini::MiniAction::Restore {
                         if let Some(w) = self.window.as_deref() { self.mini.exit(w); }
@@ -659,10 +663,10 @@ impl App for Rustify {
             background(ctx, self.glow.unwrap(), 0x8056fa);
             self.login_screen(ctx)
         }
-        if !drew_mini {
-            if let Some(w) = &self.window {
-                chrome::controls(ctx, w)
-            }
+        if drew_mini {
+            chrome::no_controls()
+        } else if let Some(w) = &self.window {
+            chrome::controls(ctx, w)
         }
         self.mini.finish_frame(ctx, drew_mini);
     }
@@ -670,10 +674,10 @@ impl App for Rustify {
         if let Some(d) = self.desk.as_mut() {
             if p.is_dir() {
                 d.add_folder(p.to_string_lossy().into_owned());
-                d.go(Route::Files)
+                d.go_local()
             } else if local_files::is_audio_file(p) {
                 d.add_file(p);
-                d.go(Route::Files)
+                d.go_local()
             } else {
                 ctx.toast(Some(Icon::Warning), tr("This file type can’t be played"))
             }
@@ -707,6 +711,10 @@ impl App for Rustify {
         true
     }
 }
+/// The name of the desktop file and the icon on Linux. Wayland finds both by the id of the window.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const APP_ID: &str = "io.github.davidonchik.Rustify";
+
 fn run_app() -> Result<(), String> {
     #[cfg(windows)]
     if let Some(result) = setup::startup() {
@@ -741,6 +749,7 @@ fn run_app() -> Result<(), String> {
     let stored = std::fs::read(user_data::data_dir().join("interface.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<model::Extras>(&b).ok());
+    css::set_colors(stored.as_ref().map_or_else(Default::default, |e| e.colors));
     let app = Rustify {
         #[cfg(windows)]
         start_minimized: startup == autostart::Mode::Minimized,
@@ -765,7 +774,7 @@ fn run_app() -> Result<(), String> {
             #[cfg(windows)]
             visible: !app.start_minimized,
             title: tr("Rustify").into(),
-            app_id: "rustify".into(),
+            app_id: APP_ID.into(),
             icon: Some(chrome::app_icon()),
             size: (1340. * USUAL, 844. * USUAL),
             min_size: MIN_SIZE,

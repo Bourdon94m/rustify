@@ -171,8 +171,9 @@ impl ScrollArea {
         self.show_inner(ui, |ui, visible| {
             let stride = row_height + ui.spacing;
             let top = (visible.min.y - inset).max(0.0);
-            let first = ((top / stride).floor() as usize).min(count);
-            let n = (visible.height() / stride).ceil() as usize + 2;
+            // One more on each side, so that Tab finds the row it scrolls to.
+            let first = ((top / stride).floor() as usize).saturating_sub(1).min(count);
+            let n = (visible.height() / stride).ceil() as usize + 3;
             let last = (first + n).min(count);
             ui.space(first as f32 * stride);
             let out = f(ui, first..last);
@@ -212,7 +213,7 @@ impl ScrollArea {
             let max = (s.axes[a].content - size[a]).max(0.0);
             if restored { max.max(s.axes[a].target) } else { max }
         });
-        let wheel = ui.ctx.scroll_area_axes(id, view.intersect(ui.clip), ui.layer, self.x, self.y);
+        let wheel = ui.scroll_wheel(id, view, self.x, self.y);
         let wheel = [wheel.x, wheel.y];
         ui.ctx.set_draggable(id, self.x && max[0] > 0.5, self.y && max[1] > 0.5);
         let finger = ui.ctx.finger_axis(id);
@@ -360,7 +361,7 @@ impl ScrollArea {
                 Rect { min: vec2(start, view.max.y - reach), max: vec2(start + len, view.max.y) }
             };
             // A finger scrolls the content. The bar only shows where it is.
-            let hit = if ui.ctx.input.touch { Rect::default() } else { hit };
+            let hit = if cfg!(target_os = "android") { Rect::default() } else { hit };
             let r = ui.interact(id.with(("bar", a)), hit, Sense::Drag);
             let p0 = if a == 1 { ui.ctx.input.press_origin.y } else { ui.ctx.input.press_origin.x };
             if r.pressed {
@@ -458,6 +459,7 @@ mod tests {
     use super::*;
     use crate::context::Context;
     use crate::geometry::rect;
+    use crate::input::Event;
     use crate::widgets::panel::region;
 
     #[test]
@@ -473,6 +475,25 @@ mod tests {
                 });
             });
             ctx.end_frame();
+        }
+    }
+
+    #[test]
+    fn only_an_enabled_area_takes_the_wheel() {
+        for enabled in [true, false] {
+            let mut ctx = Context::new();
+            let mut offset = 0.0;
+            for t in 0..30 {
+                let ev = [Event::PointerMoved(vec2(50.0, 50.0)), Event::Scroll(vec2(0.0, -20.0))];
+                ctx.begin_frame(vec2(400.0, 300.0), 1.0, t as f64 / 60.0, &ev);
+                region(&mut ctx, "page", rect(0.0, 0.0, 400.0, 300.0), |ui| {
+                    ui.enabled = enabled;
+                    ScrollArea::new().show(ui, |ui| ui.space(2000.0));
+                    offset = scroll_offset(ui, "scroll").y;
+                });
+                ctx.end_frame();
+            }
+            assert_eq!(offset > 0.0, enabled, "{offset}");
         }
     }
 

@@ -469,25 +469,25 @@ impl Context {
         self.hits.clear();
         self.hovered = None;
         self.scroll_target = [None; 2];
-        if self.input.cancelled {
+        if self.input.canceled {
             self.active = None;
             self.drag = None;
             self.touch.reset();
         }
         // A finger can move on within the frame it came down in.
         let at = match self.input.pointer {
-            Some(_) if self.input.touch && self.input.pressed => Some(self.input.press_origin),
+            Some(_) if cfg!(target_os = "android") && self.input.pressed => Some(self.input.press_origin),
             p => p,
         };
         // A finger that stops a fling must not click what was flying by.
         let mut caught = false;
         if self.input.pressed {
-            caught = self.input.touch
+            caught = cfg!(target_os = "android")
                 && self.touch.fling.is_some_and(|f| {
                     at.is_some_and(|p| self.hit_at(p, |h| h.scroll).1.contains(&Some(f.area)))
                 });
             self.touch.reset();
-            self.touch.undecided = self.input.touch;
+            self.touch.undecided = cfg!(target_os = "android");
         }
         if let Some(p) = at {
             let (best, areas) = self.hit_at(p, |h| h.scroll);
@@ -516,9 +516,13 @@ impl Context {
             self.drag = None;
             self.active = None;
         }
-        if self.input.take_key(Key::Tab) {
-            self.move_focus(if self.input.modifiers.shift { -1 } else { 1 });
+        // Each with the Shift it was pressed with, which may be up again by now.
+        for (key, m) in self.input.keys.clone() {
+            if key == Key::Tab {
+                self.move_focus(if m.shift { -1 } else { 1 });
+            }
         }
+        self.input.take_key(Key::Tab);
         self.focus_list.clear();
         self.focus_seen = false;
 
@@ -570,7 +574,7 @@ impl Context {
 
     /// Turns a finger drag, or the fling after it, into scrolling of one area.
     fn finger_scroll(&mut self) {
-        let finger = self.input.touch && (self.input.down || self.input.released);
+        let finger = cfg!(target_os = "android") && (self.input.down || self.input.released);
         let mut moved = 0.0;
         if finger
             && self.touch.undecided
@@ -701,7 +705,7 @@ impl Context {
         d.time = self.time as f32;
         d.ppp = self.pixels_per_point;
         d.quality = self.quality;
-        if self.input.pending() || self.text.needs_rebuild() {
+        if self.input.unfinished() || self.text.needs_rebuild() {
             self.repaint = true;
         }
         // Glyphs drawn before the atlas grew point at the old layout of it.
@@ -980,9 +984,10 @@ impl Context {
             || (sense != Sense::Hover && self.access_requested(id, &Action::Click));
         let pointer_click = match sense {
             Sense::Hover => false,
-            // A finger that goes down may be about to scroll.
-            Sense::Press if !self.input.touch => held && self.input.pressed,
-            Sense::Press | Sense::Click | Sense::Drag => held && self.input.released && hovered,
+            Sense::Press => held && self.input.pressed,
+            Sense::Click | Sense::Drag => {
+                held && self.input.released && !self.input.canceled && hovered
+            }
         };
         // The app reacts to a click after this frame has laid out what it
         // showed before, so the next frame has to follow without waiting for
@@ -1027,10 +1032,40 @@ impl Context {
             self.focus_seen = true;
         }
     }
+    /// How many widgets take keyboard focus so far. See [`Context::focus_after`].
+    pub fn focus_mark(&self) -> usize {
+        self.focus_list.len()
+    }
+    /// Puts the widgets drawn since `mark` right behind `id` for Tab, such as what a field has opened
+    /// below itself. Returns `true` if one of them has the focus.
+    pub fn focus_after(&mut self, mark: usize, id: Id) -> bool {
+        let new = self.focus_list.split_off(mark.min(self.focus_list.len()));
+        let inside = self.focus.is_some_and(|f| new.contains(&f));
+        let at = self.focus_list.iter().position(|x| *x == id).map_or(self.focus_list.len(), |i| i + 1);
+        self.focus_list.splice(at..at, new);
+        inside
+    }
     /// Gives keyboard focus to `id`, or takes it away with `None`.
     pub fn set_focus(&mut self, id: Option<Id>) {
         self.focus = id;
         self.focus_seen = true;
+    }
+    /// Moves keyboard focus among the widgets drawn so far, as Tab and Shift Tab do.
+    pub fn step_focus(&mut self, by: i32) {
+        self.move_focus(by);
+        self.focus_seen = true;
+        self.repaint = true;
+    }
+    /// Gives keyboard focus to `id` as Tab does: with a ring, scrolled into view and pressed by Enter.
+    pub fn focus_with_keys(&mut self, id: Id) {
+        self.set_focus(Some(id));
+        self.focus_by_key = true;
+        self.reveal = Some((id, 3));
+        self.repaint = true;
+    }
+    /// The widget that got the focus from the keyboard, to give it back later.
+    pub fn key_focus(&self) -> Option<Id> {
+        self.focus.filter(|_| self.focus_by_key)
     }
     /// Keyboard focus is independent of the theme's ring visibility.
     pub fn shows_focus(&self, id: Id) -> bool {
@@ -1216,9 +1251,14 @@ impl Context {
     /// Labels the node `id` described this frame, for widgets without text of
     /// their own, such as sliders.
     pub fn access_label(&mut self, id: Id, label: impl Into<String>) {
-        if let Some(n) = self.access.nodes.iter_mut().rev().find(|n| n.id == id) {
+        if let Some(n) = self.access_edit(id) {
             n.label = label.into();
         }
+    }
+
+    /// The node `id` described this frame, to say more about it than its widget did.
+    pub fn access_edit(&mut self, id: Id) -> Option<&mut Node> {
+        self.access.nodes.iter_mut().rev().find(|n| n.id == id)
     }
 
     /// Labels every node described since `from` (an index into
@@ -1252,6 +1292,17 @@ impl Context {
         }
     }
 
+    /// Returns what a screen reader wants to select in the field `id`, in bytes
+    /// of its value. The caret goes to the second one.
+    pub fn take_access_selection(&mut self, id: Id) -> Option<(usize, usize)> {
+        let i =
+            self.access.requests.iter().position(|(i, a)| *i == id && matches!(a, Action::Select(..)))?;
+        match self.access.requests.remove(i).1 {
+            Action::Select(anchor, caret) => Some((anchor, caret)),
+            _ => None,
+        }
+    }
+
     /// Returns the value a screen reader wants to give the slider or stepper `id`.
     pub fn take_access_number(&mut self, id: Id) -> Option<f64> {
         let i =
@@ -1280,13 +1331,13 @@ impl Context {
                 self.focus = Some(id);
                 self.focus_by_key = true;
                 let k = if a == Action::Increment { Key::Right } else { Key::Left };
-                self.input.keys.push((k, Default::default()));
+                self.input.push_key(k, Default::default());
             }
             Action::ReplaceSelection(t) => {
                 self.focus = Some(id);
-                self.input.text.push_str(t);
+                self.input.push_text(t.clone(), false);
             }
-            Action::Click | Action::SetValue(_) | Action::SetNumber(_) => {}
+            Action::Click | Action::SetValue(_) | Action::SetNumber(_) | Action::Select(..) => {}
         }
         self.access.requests.push((id, a));
     }
@@ -1412,7 +1463,7 @@ impl Context {
     /// Returns the payload when it is released over `rect`. Only the first caller
     /// gets it.
     pub fn take_drop<P: 'static>(&mut self, rect: Rect) -> Option<P> {
-        if !self.input.released || !self.drag_over::<P>(rect) {
+        if !self.input.released || self.input.canceled || !self.drag_over::<P>(rect) {
             return None;
         }
         let d = self.drag.take()?;
@@ -1575,6 +1626,55 @@ mod tests {
         run(&mut c, &[Event::PointerDown]);
         run(&mut c, &[Event::PointerUp]);
         assert_eq!(got, (false, true));
+    }
+
+    #[test]
+    fn every_tab_moves_the_focus_its_own_way() {
+        let shift = |on| Event::Modifiers(crate::input::Modifiers { shift: on, ..Default::default() });
+        let tab = Event::Key(Key::Tab);
+        for (events, want) in [
+            (vec![tab.clone(), tab.clone()], "c"),
+            (vec![shift(true), tab.clone(), shift(false)], "c"),
+            (vec![tab.clone(), shift(true), tab.clone(), shift(false)], "a"),
+        ] {
+            let mut c = Context::new();
+            c.set_focus(Some(Id::new("a")));
+            let mut run = |ev: &[Event]| {
+                frame(&mut c, ev, |c| {
+                    for id in ["a", "b", "c"] {
+                        c.focusable(Id::new(id));
+                    }
+                });
+            };
+            run(&[]);
+            run(&events);
+            assert_eq!(c.focus, Some(Id::new(want)), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_tap_clicks_and_a_canceled_press_does_not() {
+        let up = [Event::PointerUp, Event::PointerLeft];
+        for (end, want) in [
+            (&up[..], true),
+            (&[Event::Focus(false)], false),
+            (&[Event::PointerCanceled, Event::PointerLeft], false),
+        ] {
+            let mut c = Context::new();
+            let mut clicked = false;
+            let mut run = |c: &mut Context, ev: &[Event]| {
+                frame(c, ev, |c| {
+                    let l = c.layer(Id::new("l"), Order::Content);
+                    let r = rect(0.0, 0.0, 100.0, 100.0);
+                    clicked |= c.interact(Id::new("a"), r, r, l, Sense::Click).clicked;
+                });
+            };
+            run(&mut c, &[]);
+            run(&mut c, &[Event::PointerMoved(vec2(10.0, 10.0)), Event::PointerDown]);
+            run(&mut c, end);
+            run(&mut c, &[]);
+            assert_eq!(clicked, want, "{end:?}");
+        }
     }
 
     #[test]

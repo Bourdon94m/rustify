@@ -3,6 +3,9 @@ fn extras_path() -> PathBuf {
     user_data::data_dir().join("interface.json")
 }
 
+/// How long after a change of the Discord settings another one belongs to the same row of them.
+const DISCORD_SETTLES: Duration = Duration::from_secs(2);
+
 fn restore_for_account(saved: &str, current: &str) -> bool {
     saved.is_empty() || current.is_empty() || saved.eq_ignore_ascii_case(current)
 }
@@ -218,8 +221,8 @@ impl Desk {
     }
     pub fn new(s: AuthSession) -> Self {
         let prefs = user_data::load_preferences();
-        let mut extra: Extras = match std::fs::read(extras_path()) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+        let mut extra: Extras = match user_data::read_settings(&extras_path()) {
+            Some(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(extra) => extra,
                 Err(_) => {
                     let _ = std::fs::write(extras_path().with_extension("json.bak"), &bytes);
@@ -229,7 +232,7 @@ impl Desk {
                     }
                 }
             },
-            Err(_) => Extras {
+            None => Extras {
                 lyric_size: 1,
                 ..Default::default()
             },
@@ -256,9 +259,11 @@ impl Desk {
             extra.quality_split = true;
         }
         extra.validate_eq();
+        css::set_colors(extra.colors);
         rustify_core::spclient::set_audio_quality(extra.audio_quality);
         let cached_access = extra.dj_access;
         let skin = extra.skin.unwrap_or_default();
+        let glass = extra.glass;
         let account = s.username().unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let jobs = Jobs {
@@ -324,6 +329,7 @@ impl Desk {
                 player.clone(),
                 extra.connect_id.clone(),
                 !extra.no_connect && !cfg!(test),
+                extra.private_session(),
             ),
             media: None,
             hotkeys: None,
@@ -351,9 +357,9 @@ impl Desk {
             news: updater::News::startup(),
             v: View::default(),
             #[cfg(not(feature = "lab"))]
-            look: Look::of(skin),
+            look: Look::of(skin, &glass),
             #[cfg(feature = "lab")]
-            look: if skin == Skin::Glass { lab::look() } else { Look::of(skin) },
+            look: if skin == Skin::Glass { lab::look() } else { Look::of(skin, &glass) },
             #[cfg(feature = "lab")]
             lab: Default::default(),
         };
@@ -364,8 +370,9 @@ impl Desk {
         if !cfg!(test) {
             d.jobs.dj_access();
         }
-        if d.extra.discord && !cfg!(test) {
-            d.presence = discord::spawn()
+        if d.extra.own_presence() && !cfg!(test) {
+            d.presence = discord::spawn();
+            d.v.own_presence = true;
         }
         for r in [
             Route::home(),
@@ -528,13 +535,9 @@ impl Desk {
                 a.position_ms
             };
         }
-        user_data::save_preferences(p);
+        self.v.unsaved = user_data::save_preferences(p).is_err();
         if let Ok(bytes) = serde_json::to_vec(&self.extra) {
-            let path = extras_path();
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(tmp, path);
-            }
+            let _ = user_data::write_settings(&extras_path(), &bytes);
         }
     }
     pub fn shutdown(&mut self, ctx: &mut Context) {
@@ -555,11 +558,7 @@ impl Desk {
         self.art.clear(ctx);
         self.extra.history.clear();
         if let Ok(b) = serde_json::to_vec(&self.extra) {
-            let path = extras_path();
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(tmp, path);
-            }
+            let _ = user_data::write_settings(&extras_path(), &b);
         }
     }
     pub fn reload(&mut self, r: Route) {
@@ -586,8 +585,14 @@ impl Desk {
         }
     }
     pub fn go(&mut self, r: Route) {
-        if r.uri() == rustify_core::dj::URI {
-            self.open_dj();
+        if rustify_core::dj::is_uri(r.uri()) {
+            if self.dj.open {
+                self.dj.open = false;
+                self.dj.editing = false;
+                self.v.menu = None;
+            } else {
+                self.open_dj();
+            }
             return;
         }
         if r != self.route {
@@ -806,11 +811,11 @@ impl Desk {
     }
     pub fn open(&mut self, ctx: &mut Context, u: &str) {
         if rustify_core::dj::is_uri(u) {
-            self.open_dj_checked(ctx);
+            self.toggle_dj(ctx);
         } else if let Some(r) = Route::link(u) {
             self.go(r)
         } else if u == LOCAL {
-            self.go(Route::Files)
+            self.go_local()
         } else {
             ctx.toast(
                 Some(Icon::Info),
@@ -1339,11 +1344,33 @@ impl Desk {
         }
         self.scan()
     }
-    pub fn sync_discord(&mut self) {
-        if !self.extra.discord {
-            return;
+    /// Saves a change of the Discord settings. The first one counts at once, more of them in a row
+    /// only when the listener has decided: Discord passes on five changes in 20 seconds.
+    pub fn discord_changed(&mut self) {
+        let now = Instant::now();
+        let last = self.v.discord_changed.replace(now);
+        let more = last.is_some_and(|at| now - at < DISCORD_SETTLES);
+        self.v.discord_due = Some(if more { now + DISCORD_SETTLES } else { now });
+        self.save();
+    }
+    fn apply_discord(&mut self) {
+        self.v.own_presence = self.extra.own_presence();
+        if !self.v.own_presence {
+            // The connection stays, as Discord takes two of them a minute.
+            if let Some(p) = self.presence.as_ref().filter(|_| self.v.last_presence.take().is_some()) {
+                p.clear()
+            }
+        } else if self.presence.is_none() {
+            self.presence = discord::spawn()
         }
-        let Some(p) = &self.presence else { return };
+        self.connect.set_private(self.extra.private_session());
+    }
+    pub fn sync_discord(&mut self) {
+        if self.v.discord_due.is_some_and(|at| at <= Instant::now()) {
+            self.v.discord_due = None;
+            self.apply_discord();
+        }
+        let Some(p) = self.presence.as_ref().filter(|_| self.v.own_presence) else { return };
         let a = &self.audio;
         // Discord can show an elapsed timer even for a timestamp-free Listening activity.
         if let Some(t) = a.now_playing.as_ref().filter(|_| a.playing && !a.paused) {
@@ -1425,9 +1452,18 @@ impl Desk {
         self.player.play_track(t.clone())
     }
     pub fn choose_playlist_cover(&mut self, ctx: &mut Context, uri: &str) {
-        if let Some(path) = native::pick_image() {
-            self.set_playlist_cover(ctx, uri, Some(&path));
+        if self.can_pick(ctx) {
+            self.jobs.pick_cover(uri.into())
         }
+    }
+
+    /// Says what is missing when there is no file dialog.
+    pub fn can_pick(&self, ctx: &mut Context) -> bool {
+        let can = native::can_pick();
+        if !can {
+            ctx.toast(Some(Icon::Warning), tr("Install zenity or kdialog to choose files."))
+        }
+        can
     }
 
     pub fn set_playlist_cover(&mut self, ctx: &mut Context, uri: &str, source: Option<&str>) {
@@ -1883,6 +1919,13 @@ impl Desk {
                 Event::Changed(result) => self.finish_change(ctx, result),
                 Event::Picked(Some(path)) => self.add_folder(path),
                 Event::Picked(None) => (),
+                Event::Forgotten(gone) => {
+                    for list in [&mut self.prefs.local_folders, &mut self.prefs.local_files] {
+                        list.retain(|p| !gone.contains(p))
+                    }
+                    self.save();
+                    self.jobs.send(Event::Scanned(!self.v.unsaved))
+                }
                 Event::Scanned(ok) => {
                     self.v.scanning = false;
                     if std::mem::take(&mut self.v.rescan) {
@@ -1891,6 +1934,8 @@ impl Desk {
                         self.reload(Route::Files);
                         ctx.toast(Some(Icon::Check), tr("Local files updated"))
                     } else {
+                        // The folders that could be read are up to date all the same.
+                        self.reload(Route::Files);
                         ctx.toast(
                             Some(Icon::Warning),
                             tr("Scan failed. Check your music folders."),
@@ -1991,6 +2036,11 @@ impl Desk {
                 Event::ExportDone(id, outcome) => {
                     self.export_done(ctx, id, outcome);
                 }
+                Event::PickedCover(playlist, path) => {
+                    if path.is_some() {
+                        self.set_playlist_cover(ctx, &playlist, path.as_deref())
+                    }
+                }
                 Event::PickedDownloadFolder(path) => {
                     self.picked_download_folder(ctx, path);
                 }
@@ -2046,6 +2096,9 @@ impl Desk {
             self.v.seek = None
         }
         self.sync_discord();
+        if let Some(at) = self.v.discord_due {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+        }
         self.sync_tray();
         if ctx.time > 0.5 {
             self.v.snapshot_ready = true

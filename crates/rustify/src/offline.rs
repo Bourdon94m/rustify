@@ -84,6 +84,9 @@ impl Desk {
     }
 
     pub fn pick_download_folder(&mut self, ctx: &mut Context, pending: Option<ExportPick>) {
+        if !self.can_pick(ctx) {
+            return;
+        }
         self.v.pending_download_pick = pending;
         self.jobs.pick_download_folder();
         ctx.request_repaint();
@@ -253,7 +256,50 @@ impl Desk {
     }
 
     pub fn is_downloaded(&self, uri: &str) -> bool {
-        self.downloads.get(uri).is_some()
+        if uri.starts_with("spotify:track:") {
+            self.downloads.has_track(uri)
+        } else {
+            self.downloads.get(uri).is_some()
+        }
+    }
+
+    /// Downloads one track for offline listening, without writing an export file.
+    pub fn start_track_download(&mut self, ctx: &mut Context, track: &Track) {
+        if !can_download(track) || self.is_downloaded(&track.uri) {
+            return;
+        }
+        if self.download.is_some() {
+            ctx.toast(Some(Icon::Info), tr("A download is already in progress."));
+            return;
+        }
+        let uri = track.uri.clone();
+        let title = if track.title.is_empty() {
+            uri.clone()
+        } else {
+            track.title.clone()
+        };
+        let snapshot = OfflinePlaylist {
+            uri: uri.clone(),
+            title: title.clone(),
+            tracks: vec![track.clone()],
+            total_tracks: 1,
+            total_ms: track.duration_ms,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download = Some(ActiveDownload {
+            uri: uri.clone(),
+            title: title.clone(),
+            done: 0,
+            total: 1,
+            canceling: false,
+            cancel: cancel.clone(),
+        });
+        self.jobs
+            .download_playlist(uri, Some(snapshot), cancel, self.extra.download_quality);
+        let msg = tf("Downloading {name}", &[("name", &title)]);
+        ctx.toast(Some(Icon::Download), &msg);
+        ctx.request_repaint();
     }
 
     pub fn start_download(&mut self, ctx: &mut Context, uri: &str) {
@@ -317,11 +363,14 @@ impl Desk {
         }
         let cache = AudioCache::default_dir();
         let uri = canonical_uri(uri);
-        if self
-            .downloads
-            .remove_playlist_and_unpin(&uri, &cache)
-            .is_some()
-        {
+        let removed = if uri.starts_with("spotify:track:") {
+            self.downloads.remove_track_and_unpin(&uri, &cache)
+        } else {
+            self.downloads
+                .remove_playlist_and_unpin(&uri, &cache)
+                .is_some()
+        };
+        if removed {
             let _ = self.downloads.save_default();
             ctx.toast(Some(Icon::Trash), tr("Download removed"));
             ctx.request_repaint();
@@ -352,13 +401,25 @@ impl Desk {
         }
         match outcome {
             DownloadOutcome::Done(playlist) => {
+                let single = playlist.uri.starts_with("spotify:track:");
                 let name = if playlist.title.is_empty() {
                     playlist.uri.clone()
                 } else {
                     playlist.title.clone()
                 };
                 let mut next = self.downloads.clone();
-                next.insert(*playlist);
+                if single {
+                    for track in &playlist.tracks {
+                        if can_download(track) {
+                            next.insert_downloaded_track(track);
+                        }
+                    }
+                    if playlist.tracks.is_empty() {
+                        next.insert_track(&playlist.uri);
+                    }
+                } else {
+                    next.insert(*playlist);
+                }
                 match next.save_default() {
                     Ok(()) => {
                         self.downloads = next;
@@ -437,7 +498,7 @@ impl Desk {
         shift
     }
 
-    /// Compact ring above the covers of the folded rail while a download runs.
+    /// Compact ring above the covers of the folded rail while a download runs, at the top of `a`.
     /// Returns how far the covers move down for it.
     pub fn spotify_rail_download(&mut self, ui: &mut Ui, a: Rect) -> f32 {
         let show = ui
@@ -466,13 +527,13 @@ impl Desk {
             return shift;
         };
         let (label, tip) = (DownloadButton::Active { done, total, canceling }).labels();
-        let b = sub(a, a.width() * 0.5 - 16., 56., 32., 32.);
+        let b = sub(a, a.width() * 0.5 - 16., 0., 32., 32.);
         let id = ui.make_id("rail-download");
         let r = ui.interact(id, b, Sense::Click);
         if r.hovered {
             ui.ctx.cursor = rust_glass::context::Cursor::Pointer
         }
-        ui.ctx.focusable(id);
+        ui.focusable(id);
         if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Button, b) {
             n.label(&label);
         }

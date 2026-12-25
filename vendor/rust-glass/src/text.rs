@@ -19,6 +19,13 @@ pub(crate) const ATLAS_SIZE: u32 = 2048;
 pub(crate) const MAX_ATLAS_SIZE: u32 = 4096;
 pub(crate) const SPRITE_ATLAS_SIZE: u32 = 1024;
 
+fn is_cyrillic(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F | 0x1E030..=0x1E08F
+    )
+}
+
 /// Font weight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Weight {
@@ -120,6 +127,25 @@ pub(crate) struct Glyph {
     flags: CacheKeyFlags,
 }
 
+/// What letters that are shaped together take of a line.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cell {
+    /// Byte range in the source text.
+    pub start: usize,
+    pub end: usize,
+    pub left: f32,
+    pub right: f32,
+    /// Read from right to left.
+    pub rtl: bool,
+}
+
+impl Cell {
+    /// Where the caret is before the letters and after them.
+    fn edges(&self) -> (f32, f32) {
+        if self.rtl { (self.right, self.left) } else { (self.left, self.right) }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Line {
     pub top: f32,
@@ -127,8 +153,24 @@ pub(crate) struct Line {
     /// Byte range in the source text.
     pub start: usize,
     pub end: usize,
-    /// (byte offset, x) for every cursor stop on the line, in order.
-    pub stops: Vec<(usize, f32)>,
+    /// In the order of the bytes, which text in two directions does not have on the screen.
+    pub cells: Vec<Cell>,
+    /// The paragraph starts on the right.
+    pub rtl: bool,
+}
+
+impl Line {
+    fn empty(top: f32, height: f32, at: usize) -> Self {
+        Self { top, height, start: at, end: at, cells: Vec::new(), rtl: false }
+    }
+    /// Where the caret before byte `index` is.
+    fn caret(&self, index: usize) -> f32 {
+        match self.cells.iter().rev().find(|c| c.start <= index) {
+            Some(c) if index >= c.end => c.edges().1,
+            Some(c) => c.edges().0,
+            None => self.cells.first().map_or(0.0, |c| c.edges().0),
+        }
+    }
 }
 
 /// Text that has been shaped and laid out. Paint it with
@@ -153,8 +195,7 @@ impl TextLayout {
                 if next_starts_here {
                     continue;
                 }
-                let x = l.stops.iter().rev().find(|s| s.0 <= index).map_or(0.0, |s| s.1);
-                return (x, l.top, l.height);
+                return (l.caret(index), l.top, l.height);
             }
         }
         (0.0, 0.0, self.font_size * 1.3)
@@ -163,11 +204,34 @@ impl TextLayout {
     /// Left and right end of what lies between two bytes, on the line the first of them is on.
     pub fn span(&self, start: usize, end: usize) -> Option<(f32, f32)> {
         let line = self.lines.iter().find(|l| l.start <= start && start < l.end)?;
-        let cells = line.stops.windows(2).filter(|c| (start..end).contains(&c[0].0));
+        let cells = line.cells.iter().filter(|c| (start..end).contains(&c.start));
         cells.fold(None, |found, c| {
             let (a, b) = found.unwrap_or((f32::MAX, f32::MIN));
-            Some((a.min(c[0].1), b.max(c[1].1)))
+            Some((a.min(c.left), b.max(c.right)))
         })
+    }
+
+    /// What lies between two bytes as (left, right, top, height). A line with text in two directions
+    /// can have several pieces.
+    pub(crate) fn pieces(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for l in &self.lines {
+            let from = out.len();
+            let mut cells: Vec<&Cell> = l.cells.iter().filter(|c| c.start < end && start < c.end).collect();
+            cells.sort_by(|a, b| a.left.total_cmp(&b.left));
+            for c in cells {
+                match out[from..].last_mut() {
+                    Some(p) if c.left <= p.1 + 0.5 => p.1 = p.1.max(c.right),
+                    _ => out.push((c.left, c.right, l.top, l.height)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the paragraph around byte `index` starts on the right.
+    pub(crate) fn rtl(&self, index: usize) -> bool {
+        self.lines.iter().rev().find(|l| l.start <= index).is_some_and(|l| l.rtl)
     }
 
     /// Returns the byte index closest to `point`.
@@ -176,14 +240,12 @@ impl TextLayout {
         let Some(line) = self.lines.iter().find(|l| p.y < l.top + l.height).or(self.lines.last()) else {
             return 0;
         };
-        let mut best = (f32::MAX, line.start);
-        for &(i, x) in &line.stops {
-            let d = (x - p.x).abs();
-            if d < best.0 {
-                best = (d, i);
-            }
-        }
-        best.1
+        let distance = |c: &Cell| (c.left - p.x).max(p.x - c.right).max(0.0);
+        let Some(c) = line.cells.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
+            return line.start;
+        };
+        let (before, after) = c.edges();
+        if (before - p.x).abs() <= (after - p.x).abs() { c.start } else { c.end }
     }
 }
 
@@ -255,8 +317,13 @@ pub struct TextEngine {
     /// Family name of the interface font. Change it after
     /// [`TextEngine::add_font`] to use your own font.
     pub sans: String,
+    /// Family name for Cyrillic runs of the interface font. Empty lets the
+    /// platform fallback cover them.
+    pub sans_cyrillic: String,
     /// Family name of the display font for big titles (falls back to `sans`).
     pub title: String,
+    /// Family name for Cyrillic runs of the display font.
+    pub title_cyrillic: String,
     /// Family name of the monospace font.
     pub mono: String,
     frame: u64,
@@ -337,6 +404,8 @@ impl TextEngine {
             uploads: Vec::new(),
             title: sans.clone(),
             sans,
+            sans_cyrillic: String::new(),
+            title_cyrillic: String::new(),
             mono,
             frame: 0,
             full: false,
@@ -430,11 +499,26 @@ impl TextEngine {
         } else {
             self.sans.clone()
         };
-        let mut attrs = Attrs::new().family(Family::Name(&family)).weight(CtWeight(st.weight.value()));
+        let weight = match st.weight {
+            Weight::Medium => 400,
+            Weight::Semibold => 700,
+            Weight::Black if display => 800,
+            Weight::Black => 700,
+            w => w.value(),
+        };
+        let mut attrs = Attrs::new().family(Family::Name(&family)).weight(CtWeight(weight));
         if display && st.weight == Weight::Black {
             // Spotify's large display headings use tighter tracking.
             attrs = attrs.letter_spacing(-0.04);
         }
+        let cyrillic = if st.mono {
+            ""
+        } else if display {
+            &self.title_cyrillic
+        } else {
+            &self.sans_cyrillic
+        };
+        let has_cyrillic = !cyrillic.is_empty() && text.chars().any(is_cyrillic);
         let align = match st.align {
             TextAlign::Left => None,
             TextAlign::Center => Some(CtAlign::Center),
@@ -444,7 +528,28 @@ impl TextEngine {
         b.set_metrics(Metrics::new(px, line_h));
         b.set_wrap(if st.wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
         b.set_size(st.wrap.map(|w| w * ppp), None);
-        b.set_text(text, &attrs, Shaping::Advanced, align);
+        if has_cyrillic {
+            let cyrillic_attrs = attrs.clone().family(Family::Name(cyrillic));
+            let mut spans = Vec::new();
+            let mut start = 0;
+            let mut cyrillic_run = None;
+            for (i, c) in text.char_indices() {
+                let cyr = is_cyrillic(c);
+                if cyrillic_run.is_some_and(|run| run != cyr) {
+                    let run_attrs = if cyrillic_run == Some(true) { cyrillic_attrs.clone() } else { attrs.clone() };
+                    spans.push((&text[start..i], run_attrs));
+                    start = i;
+                }
+                cyrillic_run = Some(cyr);
+            }
+            if let Some(run) = cyrillic_run {
+                let run_attrs = if run { cyrillic_attrs } else { attrs.clone() };
+                spans.push((&text[start..], run_attrs));
+            }
+            b.set_rich_text(spans, &attrs, Shaping::Advanced, align);
+        } else {
+            b.set_text(text, &attrs, Shaping::Advanced, align);
+        }
         b.shape_until_scroll(&mut self.fonts, false);
 
         // Byte offset of each source line in the full text.
@@ -461,7 +566,7 @@ impl TextEngine {
         for run in b.layout_runs() {
             last_line = Some(run.line_i);
             let base = line_start.get(run.line_i).copied().unwrap_or(0);
-            let mut stops: Vec<(usize, f32)> = Vec::with_capacity(run.glyphs.len() + 1);
+            let mut cells: Vec<Cell> = Vec::with_capacity(run.glyphs.len());
             let (mut start, mut end) = (usize::MAX, 0);
             for g in run.glyphs {
                 glyphs.push(Glyph {
@@ -475,7 +580,15 @@ impl TextEngine {
                     weight: g.font_weight,
                     flags: g.cache_key_flags,
                 });
-                stops.push((base + g.start, g.x / ppp));
+                let (left, right) = (g.x / ppp, (g.x + g.w) / ppp);
+                match cells.last_mut() {
+                    // An accent is a glyph of its own above its letter.
+                    Some(c) if c.start == base + g.start => {
+                        c.end = c.end.max(base + g.end);
+                        (c.left, c.right) = (c.left.min(left), c.right.max(right));
+                    }
+                    _ => cells.push(Cell { start: base + g.start, end: base + g.end, left, right, rtl: g.level.is_rtl() }),
+                }
                 start = start.min(base + g.start);
                 end = end.max(base + g.end);
             }
@@ -484,24 +597,18 @@ impl TextEngine {
                 start = base;
                 end = base;
             }
-            stops.push((end, last_x));
+            cells.sort_by_key(|c| c.start);
             width = width.max(last_x - run.glyphs.first().map_or(0.0, |g| g.x / ppp).min(0.0));
-            lines.push(Line { top: run.line_top / ppp, height: run.line_height / ppp, start, end, stops });
+            lines.push(Line { top: run.line_top / ppp, height: run.line_height / ppp, start, end, cells, rtl: run.rtl });
         }
         // cosmic-text lays out the empty line after a final newline itself;
         // add it only when it did not.
         if text.ends_with('\n') && last_line.is_none_or(|i| i + 1 < line_start.len()) {
             let top = lines.last().map_or(0.0, |l| l.top + l.height);
-            lines.push(Line {
-                top,
-                height: line_h / ppp,
-                start: text.len(),
-                end: text.len(),
-                stops: vec![(text.len(), 0.0)],
-            });
+            lines.push(Line::empty(top, line_h / ppp, text.len()));
         }
         if lines.is_empty() {
-            lines.push(Line { top: 0.0, height: line_h / ppp, start: 0, end: 0, stops: vec![(0, 0.0)] });
+            lines.push(Line::empty(0.0, line_h / ppp, 0));
         }
         if let (Some(w), true) = (st.wrap, st.align != TextAlign::Left) {
             width = w;
@@ -651,13 +758,36 @@ mod tests {
         let mut t = TextEngine::new();
         let l = t.layout("Hello glass\nab", &TextStyle::new(16.0));
         let (a, b) = l.span(6, 11).unwrap();
-        assert_eq!((a, b), (l.caret(6).0, l.lines[0].stops.last().unwrap().1));
+        assert_eq!((a, b), (l.caret(6).0, l.caret(11).0));
         assert_eq!(l.span(6, 14), l.span(6, 11));
         assert_eq!(l.span(12, 13).unwrap().0, 0.0);
         assert_eq!(l.span(14, 15), None);
         // From right to left the first letter is on the right.
         let l = t.layout("שלום", &TextStyle::new(16.0));
         assert!(l.span(0, 2).unwrap().0 > l.span(2, 4).unwrap().0);
+    }
+
+    #[test]
+    fn the_caret_follows_the_direction_of_the_text() {
+        let mut t = TextEngine::new();
+        let l = t.layout("\u{5d0}", &TextStyle::new(16.0));
+        assert!(l.rtl(0) && l.caret(0).0 > l.caret(2).0, "one letter starts on its right");
+        let l = t.layout("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", &TextStyle::new(16.0));
+        for i in [0, 2, 4, 6, 8] {
+            let (x, top, h) = l.caret(i);
+            assert_eq!(l.hit(vec2(x, top + h * 0.5)), i);
+            assert!(i == 0 || x < l.caret(i - 2).0);
+        }
+        assert_eq!(l.hit(vec2(-9.0, 1.0)), 8, "the text ends on the left");
+
+        // Latin letters around it keep their order, so what is selected can be in two pieces.
+        let l = t.layout("ab \u{5d0}\u{5d1} cd", &TextStyle::new(16.0));
+        assert!(!l.rtl(0));
+        assert_eq!(l.pieces(0, l.lines[0].end).len(), 1);
+        assert_eq!(l.pieces(0, 5).len(), 2, "the first Hebrew letter is not next to the Latin ones");
+        let (left, right) = l.span(3, 5).unwrap();
+        assert_eq!(l.hit(vec2(right - 0.5, 1.0)), 3);
+        assert_eq!(l.hit(vec2(left + 0.5, 1.0)), 5);
     }
 
     #[test]

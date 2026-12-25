@@ -38,6 +38,8 @@ pub enum Event {
     Changed(Result<Option<String>, &'static str>),
     Picked(Option<String>),
     Scanned(bool),
+    /// The songs of these folders and files are off the list.
+    Forgotten(Vec<String>),
     Cache(Option<u64>),
     ArtistYear(String, Option<u32>),
     DjAccess(Option<bool>),
@@ -52,6 +54,7 @@ pub enum Event {
     ExportDone(u64, ExportOutcome),
     ProfileSaved(String, String, Result<(), ()>),
     PickedDownloadFolder(Option<String>),
+    PickedCover(String, Option<String>),
 }
 #[derive(Clone)]
 pub struct Jobs {
@@ -312,6 +315,9 @@ impl Jobs {
             .await
             .ok()
             .flatten();
+            if img.is_none() && cached {
+                cover_cache::forget(&url)
+            }
             j.send(Event::Art(url, img.ok_or(gone), cached));
         });
     }
@@ -355,9 +361,8 @@ impl Jobs {
         let j = self.clone();
         tokio::task::spawn_blocking(move || {
             let paths: Vec<_> = dirs.into_iter().map(PathBuf::from).collect();
-            j.send(Event::Scanned(
-                local_files::scan_and_register(&paths).is_ok(),
-            ));
+            let done = local_files::scan_and_register(&paths);
+            j.send(Event::Scanned(done.is_ok_and(|(_, missed)| missed.is_none())));
         });
     }
     pub fn pick_folder(&self) {
@@ -367,6 +372,10 @@ impl Jobs {
     pub fn pick_download_folder(&self) {
         let j = self.clone();
         tokio::task::spawn_blocking(move || j.send(Event::PickedDownloadFolder(native::pick_folder())));
+    }
+    pub fn pick_cover(&self, playlist: String) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || j.send(Event::PickedCover(playlist, native::pick_image())));
     }
     pub fn export_tracks(
         &self,
@@ -763,10 +772,11 @@ async fn export_track(
         Some(v) => v,
         None => sp.fetch_decrypted_ogg(&resolved).await?,
     };
+    let data = rustify_core::downloads::playable_ogg(&data);
     let path = rustify_core::downloads::export_file_path(dir, track, format);
     let ext = rustify_core::downloads::audio_extension(format);
     let tmp = path.with_extension(format!("{ext}.part"));
-    std::fs::write(&tmp, &data)?;
+    std::fs::write(&tmp, data)?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -795,15 +805,15 @@ async fn download_track(
         .await
         .unwrap_or_else(|| track_uri.to_string());
     if let Some((format, data)) = cache.get(track_uri) {
-        return cache.put_pinned(track_uri, format, &data);
+        return cache.put_pinned(track_uri, format, rustify_core::downloads::playable_ogg(&data));
     }
     if resolved != track_uri {
         if let Some((format, data)) = cache.get(&resolved) {
-            return cache.put_pinned(track_uri, format, &data);
+            return cache.put_pinned(track_uri, format, rustify_core::downloads::playable_ogg(&data));
         }
     }
     let (format, data) = sp.fetch_decrypted_ogg(&resolved).await?;
-    cache.put_pinned(track_uri, format, &data)
+    cache.put_pinned(track_uri, format, rustify_core::downloads::playable_ogg(&data))
 }
 
 fn download_error(e: &SpotifyError) -> String {
@@ -822,3 +832,19 @@ fn download_error(e: &SpotifyError) -> String {
 pub const VW: u32 = 288;
 pub const VH: u32 = 512;
 pub const FPS: f64 = 20.;
+
+#[cfg(test)]
+mod tests {
+    /// Spotify sends covers of some playlists as WebP.
+    #[test]
+    fn covers_come_in_three_formats() {
+        let webp = [
+            82, 73, 70, 70, 34, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 22, 0, 0, 0, 48, 1, 0, 157, 1, 42, 1, 0, 1, 0, 14, 192, 254, 37, 164, 0, 3, 112,
+            0, 0, 0, 0,
+        ];
+        assert!(image::load_from_memory(&webp).is_ok());
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+            assert!(format.reading_enabled(), "{format:?}");
+        }
+    }
+}

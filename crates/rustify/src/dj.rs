@@ -43,6 +43,7 @@ enum Feed {
 pub struct PanelState {
     pub open: bool,
     pub editing: bool,
+    just_opened: bool,
     pub anchor: Rect,
     pub bounds: Rect,
     draft: String,
@@ -70,6 +71,7 @@ impl Default for PanelState {
         Self {
             open: false,
             editing: false,
+            just_opened: false,
             anchor: Rect::default(),
             bounds: Rect::default(),
             draft: String::new(),
@@ -664,6 +666,7 @@ impl Desk {
     }
     pub fn open_dj(&mut self) {
         self.dj.open = true;
+        self.dj.just_opened = true;
         self.v.search_history_open = false;
         self.v.menu = None;
     }
@@ -676,6 +679,14 @@ impl Desk {
                 self.jobs.dj_access();
             }
             ctx.toast(Some(Icon::Warning), tr(rustify_core::dj::UNAVAILABLE));
+        }
+    }
+    /// Clicking the DJ card or its sidebar entry opens the DJ, or closes it when open.
+    pub fn toggle_dj(&mut self, ctx: &mut Context) {
+        if self.dj.open {
+            self.dj_escape(ctx);
+        } else {
+            self.open_dj_checked(ctx);
         }
     }
     fn dj_close(&mut self) {
@@ -759,7 +770,9 @@ impl Desk {
         let layer = ctx.layer(id, Order::Popover);
         let screen = ctx.screen;
         let margin = 14.;
-        let gap = (home.height() * 0.36).clamp(5., 12.);
+        // From the player it opens above all of it, so that no other button is covered.
+        let bar = self.v.floating[0];
+        let gap = if bar.contains(home.center()) { home.top() - bar.top() + 8. } else { (home.height() * 0.36).clamp(5., 12.) };
         let w = 452f32.min((screen.width() - 2. * margin).max(1.));
         let desired = (screen.height() - 171.).clamp(340., 404.);
         let above_room = (home.top() - gap - margin).max(0.);
@@ -1180,6 +1193,10 @@ impl Desk {
     /// Closes the panel when a click lands outside it. The click that hit a
     /// player control is allowed to complete first.
     pub fn dj_dismiss(&mut self, ctx: &mut Context) {
+        if self.dj.just_opened {
+            self.dj.just_opened = false;
+            return;
+        }
         if self.dj.open
             && ctx.input.released
             && ctx

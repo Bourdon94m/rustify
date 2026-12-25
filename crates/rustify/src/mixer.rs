@@ -292,7 +292,7 @@ pub fn mix_play(ui: &mut Ui, a: Rect, playing: bool, loading: bool) -> bool {
             ui.add(Spinner::new().size(28.).color(WHITE));
         });
     } else {
-        p.icon(b.center(), b.width() * 0.45, if playing { Icon::Pause } else { Icon::Play }, WHITE);
+        p.icon(a.center(), a.width().min(a.height()) * 0.45, if playing { Icon::Pause } else { Icon::Play }, WHITE);
     }
     r.clicked()
 }
@@ -737,7 +737,7 @@ impl Desk {
         let b = Rect { min: vec2(a.left() + info, a.top()), max: a.max };
         let id = ui.make_id(("lane", which));
         let r = ui.interact(id, b, Sense::Drag);
-        ui.ctx.focusable(id);
+        ui.focusable(id);
         if r.pressed {
             ui.ctx.set_focus(Some(id))
         }

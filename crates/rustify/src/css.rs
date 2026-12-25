@@ -12,6 +12,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Panels of the Spotify version, and the cards on them.
+pub const PANEL: Color = Color::hex(0x121212);
+pub const CARD: Color = Color::hex(0x1f1f1f);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CustomTheme {
     pub bg_top: Option<Color>,
@@ -43,6 +47,8 @@ pub struct CustomTheme {
     pub icon_color: Option<Color>,
     pub icon_hover_bg: Option<Color>,
 
+    /// What the panels of the Spotify version are filled with. It follows from `surface_bg`.
+    pub panel: Option<Color>,
     pub surface_bg: Option<Color>,
     pub surface_bg_bottom: Option<Color>,
     pub surface_border: Option<Color>,
@@ -52,9 +58,69 @@ pub struct CustomTheme {
     pub blur: Option<f32>,
 }
 
+/// User-chosen colors for common interface elements, stored as `0xRRGGBB`.
+/// Unset fields keep the current version's default color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ThemeColors {
+    pub accent: Option<u32>,
+    pub text: Option<u32>,
+    pub muted: Option<u32>,
+    pub icons: Option<u32>,
+    pub background: Option<u32>,
+    pub panels: Option<u32>,
+    pub buttons: Option<u32>,
+    pub button_text: Option<u32>,
+    pub active_buttons: Option<u32>,
+    pub active_button_text: Option<u32>,
+    pub play_button: Option<u32>,
+    pub play_icon: Option<u32>,
+}
+
+impl ThemeColors {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_theme(self) -> CustomTheme {
+        let c = |v: Option<u32>| v.map(Color::hex);
+        CustomTheme {
+            accent: c(self.accent),
+            text: c(self.text),
+            muted: c(self.muted),
+            icon_color: c(self.icons),
+            bg_top: c(self.background),
+            bg_bottom: c(self.background),
+            surface_bg: c(self.panels),
+            surface_bg_bottom: c(self.panels),
+            button_bg: c(self.buttons),
+            button_bg_bottom: c(self.buttons),
+            button_hover_bg: self.buttons.map(|v| Color::hex(v).lerp(Color::WHITE, 0.16)),
+            button_color: c(self.button_text),
+            button_active_bg: c(self.active_buttons),
+            button_active_bg_bottom: c(self.active_buttons),
+            button_active_color: c(self.active_button_text),
+            play_bg: c(self.play_button),
+            play_bg_bottom: c(self.play_button),
+            play_color: c(self.play_icon),
+            ..Default::default()
+        }
+    }
+}
+
 impl CustomTheme {
     pub fn has_custom_bg(&self) -> bool {
         self.bg_top.is_some() || self.bg_bottom.is_some()
+    }
+    /// How much of the blurred artwork shows. A background of one's own hides it, unless the style
+    /// says how strong it is.
+    pub fn wallpaper_alpha(&self) -> f32 {
+        let solid = |c: Option<Color>| c.is_none_or(|c| c.a >= 0.99);
+        match self.wallpaper_opacity {
+            Some(op) => op.clamp(0., 1.),
+            None if self.has_custom_bg() && solid(self.bg_top) && solid(self.bg_bottom) => 0.,
+            None => 1.,
+        }
     }
     /// Colors of the Spotify desktop app.
     fn spotify() -> Self {
@@ -77,7 +143,8 @@ impl CustomTheme {
             play_bg: green,
             play_color: gray(0),
             icon_hover_bg: clear,
-            surface_bg: gray(0x1f1f1f),
+            panel: Some(PANEL),
+            surface_bg: Some(CARD),
             surface_border: clear,
             ..Default::default()
         }
@@ -90,7 +157,7 @@ impl CustomTheme {
         merge!(bg_top bg_bottom bg_glow wallpaper_opacity bg_overlay_opacity accent text muted faint ink
             button_bg button_bg_bottom button_hover_bg button_color button_border button_opacity
             button_active_bg button_active_bg_bottom button_active_color play_bg play_bg_bottom play_color
-            icon_color icon_hover_bg surface_bg surface_bg_bottom surface_border surface_opacity
+            icon_color icon_hover_bg panel surface_bg surface_bg_bottom surface_border surface_opacity
             glass_tint glass_opacity blur)
     }
 }
@@ -99,6 +166,7 @@ thread_local! {
     static ACTIVE_THEME: RefCell<CustomTheme> = RefCell::new(CustomTheme::default());
     /// What the listener's own file says, without the colors of the version below it.
     static OWN: Cell<CustomTheme> = Cell::new(CustomTheme::default());
+    static COLORS: RefCell<ThemeColors> = RefCell::new(ThemeColors::default());
     static SKIN: Cell<Skin> = const { Cell::new(Skin::Glass) };
 }
 
@@ -106,10 +174,48 @@ pub fn active() -> CustomTheme {
     ACTIVE_THEME.with(|cell| *cell.borrow())
 }
 
+/// The listener's `own` colors over those of the version.
+fn resolve(own: CustomTheme) -> CustomTheme {
+    let base = if spotify() {
+        CustomTheme::spotify()
+    } else {
+        CustomTheme::default()
+    };
+    let mut theme = own.over(base);
+    if let Some(color) = own.surface_bg.filter(|_| spotify()) {
+        // The color is that of the panels. Cards on them stay as much apart from it as usual.
+        let below = theme.bg_top.unwrap_or(Color::BLACK);
+        let panel = below.lerp(Color { a: 1., ..color }, color.a);
+        let light = 0.2126 * panel.r + 0.7152 * panel.g + 0.0722 * panel.b > 0.5;
+        let card = panel.lerp(if light { Color::BLACK } else { Color::WHITE }, 0.055);
+        (theme.panel, theme.surface_bg) = (Some(panel), Some(card));
+        if own.surface_bg_bottom == own.surface_bg {
+            theme.surface_bg_bottom = Some(card);
+        }
+    }
+    theme
+}
+
+fn refresh_active() {
+    let palette = COLORS.with(|cell| cell.borrow().to_theme());
+    let theme = resolve(palette.over(OWN.get()));
+    ACTIVE_THEME.with(|cell| *cell.borrow_mut() = theme);
+}
+
+/// The active skin and custom CSS without the element-color overrides, for
+/// showing the fallback color in the color settings.
+pub fn base_active() -> CustomTheme {
+    resolve(OWN.get())
+}
+
 pub fn set_active(theme: CustomTheme) {
     OWN.set(theme);
-    let theme = if spotify() { theme.over(CustomTheme::spotify()) } else { theme };
-    ACTIVE_THEME.with(|cell| *cell.borrow_mut() = theme);
+    refresh_active();
+}
+
+pub fn set_colors(colors: ThemeColors) {
+    COLORS.with(|cell| *cell.borrow_mut() = colors);
+    refresh_active();
 }
 
 /// Whether the Spotify version of the interface is drawn.
@@ -119,7 +225,7 @@ pub fn spotify() -> bool {
 
 pub fn set_skin(skin: Skin) {
     if SKIN.replace(skin) != skin {
-        set_active(OWN.get())
+        refresh_active()
     }
 }
 
@@ -221,10 +327,19 @@ pub fn open_folder(path: &Path) {
         } else {
             open.arg(parent);
         }
-        let _ = open.spawn();
+        launch(&mut open)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(parent).spawn();
+    launch(Command::new("xdg-open").arg(parent))
+}
+
+/// Starts a program and waits for it on the side. Without that it stays in the process list until
+/// Rustify ends.
+#[cfg(unix)]
+fn launch(command: &mut std::process::Command) {
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Open a local file with the system default application.
@@ -262,13 +377,9 @@ pub fn open_file(path: &Path) {
         }
     }
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(path).spawn();
-    }
+    launch(std::process::Command::new("open").arg(path));
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
+    launch(std::process::Command::new("xdg-open").arg(path));
 }
 
 fn file_signature(path: &Path) -> Option<(SystemTime, u64)> {
@@ -322,11 +433,10 @@ impl CssWatcher {
         }
     }
 
-    fn read_theme(path: &Path) -> CustomTheme {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|raw| parse_css_with_stats(&raw).0)
-            .unwrap_or_default()
+    /// `None` when the file can't be read right now, as while another program saves it.
+    fn read_theme(path: &Path) -> Option<CustomTheme> {
+        let raw = std::fs::read(path).ok()?;
+        Some(parse_css_with_stats(&String::from_utf8_lossy(&raw)).0)
     }
 
     fn ensure_watcher(&mut self, mut last_sig: Option<(SystemTime, u64)>) {
@@ -353,19 +463,21 @@ impl CssWatcher {
                                 continue;
                             }
                             pending = None;
-                            last_sig = sig;
                             let theme = if sig.is_some() {
-                                // A save can truncate the file before writing it.
-                                // Ignore a snapshot that changes while it is read.
-                                let before = file_signature(&path);
+                                // A save can truncate the file before writing it, or keep it
+                                // locked. The last style stays until this one is read whole.
                                 let theme = Self::read_theme(&path);
-                                if before != file_signature(&path) {
-                                    continue;
+                                match theme.filter(|_| sig == file_signature(&path)) {
+                                    Some(theme) => theme,
+                                    None => {
+                                        std::thread::sleep(Duration::from_millis(180));
+                                        continue;
+                                    }
                                 }
-                                theme
                             } else {
                                 CustomTheme::default()
                             };
+                            last_sig = sig;
                             if tx.send(theme).is_err() {
                                 break;
                             }
@@ -399,11 +511,10 @@ impl CssWatcher {
         if self.enabled && !self.loaded {
             while self.rx.try_recv().is_ok() {}
             let sig = file_signature(&self.path);
-            if sig.is_some() {
-                self.theme = Self::read_theme(&self.path);
-            }
-            self.loaded = true;
-            self.ensure_watcher(sig);
+            let theme = if sig.is_some() { Self::read_theme(&self.path) } else { Some(CustomTheme::default()) };
+            self.loaded = theme.is_some();
+            self.ensure_watcher(sig.filter(|_| self.loaded));
+            self.theme = theme.unwrap_or(self.theme);
         }
         let mut changed = false;
         while let Ok(theme) = self.rx.try_recv() {
@@ -1522,5 +1633,118 @@ mod tests {
 
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_keeps_the_last_style_until_it_can_be_read() {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        let _active = ACTIVE_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("rustify-css-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom.css");
+        std::fs::write(&path, "body { background-color: #101010; }").unwrap();
+        let mut watcher = CssWatcher::new(path.clone());
+        watcher.set_enabled(true);
+        watcher.poll();
+
+        let mut locked = std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&path).unwrap();
+        // Another length: both can be written within one tick of the file time.
+        locked.write_all(b"body { background-color: #203040; }\n").unwrap();
+        locked.sync_all().unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            watcher.poll();
+            assert_eq!(active().bg_top, Some(Color::hex(0x101010)));
+        }
+        drop(locked);
+        let read = (0..60).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            watcher.poll();
+            active().bg_top == Some(Color::hex(0x203040))
+        });
+        assert!(read, "it is read as soon as it can be");
+        watcher.set_enabled(false);
+
+        // The same for the first read.
+        let locked = std::fs::OpenOptions::new().write(true).share_mode(0).open(&path).unwrap();
+        watcher.set_enabled(true);
+        watcher.poll();
+        assert_eq!(active().bg_top, None);
+        drop(locked);
+        watcher.poll();
+        assert_eq!(active().bg_top, Some(Color::hex(0x203040)));
+        watcher.set_enabled(false);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stated_wallpaper_opacity_counts_on_any_background() {
+        let solid = CustomTheme { bg_top: Some(Color::BLACK), bg_bottom: Some(Color::BLACK), ..Default::default() };
+        assert_eq!(solid.wallpaper_alpha(), 0.);
+        assert_eq!(CustomTheme { wallpaper_opacity: Some(0.25), ..solid }.wallpaper_alpha(), 0.25);
+        assert_eq!(CustomTheme { bg_bottom: Some(Color::white(0.5)), ..solid }.wallpaper_alpha(), 1.);
+        assert_eq!(CustomTheme::default().wallpaper_alpha(), 1.);
+    }
+
+    #[test]
+    fn the_color_of_panels_fills_the_panels_of_the_spotify_version() {
+        let _active = ACTIVE_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skin = SKIN.get();
+        set_active(CustomTheme::default());
+        set_skin(Skin::Spotify);
+        assert_eq!((active().panel, active().surface_bg), (Some(PANEL), Some(CARD)));
+        set_colors(ThemeColors { panels: Some(0x203040), ..Default::default() });
+        assert_eq!(active().panel, Some(Color::hex(0x203040)));
+        assert!(active().surface_bg.unwrap().r > Color::hex(0x203040).r, "cards stand out");
+        assert_eq!(active().surface_bg, active().surface_bg_bottom);
+        assert_eq!(base_active().panel, Some(PANEL));
+        set_skin(Skin::Glass);
+        assert_eq!((active().panel, active().surface_bg), (None, Some(Color::hex(0x203040))));
+        set_colors(ThemeColors::default());
+        set_skin(skin);
+    }
+
+    #[test]
+    fn element_colors_override_skin_and_css_until_reset() {
+        let _active = ACTIVE_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skin = SKIN.get();
+        set_skin(Skin::Glass);
+        set_active(CustomTheme::default());
+        set_colors(ThemeColors {
+            accent: Some(0x112233),
+            background: Some(0x101010),
+            buttons: Some(0x203040),
+            ..Default::default()
+        });
+        assert_eq!(active().accent, Some(Color::hex(0x112233)));
+        assert_eq!(active().bg_top, Some(Color::hex(0x101010)));
+        assert_eq!(active().bg_bottom, Some(Color::hex(0x101010)));
+        assert_eq!(active().button_bg, Some(Color::hex(0x203040)));
+        assert_eq!(active().button_bg_bottom, Some(Color::hex(0x203040)));
+        assert!(active().button_hover_bg.is_some());
+
+        set_active(CustomTheme {
+            accent: Some(Color::hex(0xabcdef)),
+            text: Some(Color::hex(0xeeeeee)),
+            ..Default::default()
+        });
+        assert_eq!(active().accent, Some(Color::hex(0x112233)));
+        assert_eq!(active().text, Some(Color::hex(0xeeeeee)));
+
+        set_colors(ThemeColors::default());
+        assert_eq!(active().accent, Some(Color::hex(0xabcdef)));
+        assert_eq!(active().button_bg, None);
+        assert_eq!(active().bg_top, None);
+
+        set_active(CustomTheme::default());
+        set_skin(skin);
     }
 }

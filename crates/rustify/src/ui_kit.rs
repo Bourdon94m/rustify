@@ -55,9 +55,12 @@ impl Default for Look {
     }
 }
 impl Look {
-    pub fn of(skin: Skin) -> Self {
+    pub fn of(skin: Skin, glass: &glass::GlassStyle) -> Self {
         match skin {
-            Skin::Glass => Self::default(),
+            Skin::Glass => {
+                let usual = Self::default();
+                Self { radius: glass.radius().unwrap_or(usual.radius), ..usual }
+            }
             Skin::Spotify => Self { radius: 8., gap: 8., side: 320., row: 50., card: 155., space: 20., ..Self::default() },
         }
     }
@@ -340,6 +343,13 @@ pub fn verified_badge(ui: &mut Ui, center: Vec2, size: f32) {
     p.icon(center, size, Icon::VerifiedBadge, Color::hex(0xc5f0c9));
 }
 
+/// The seal of a profile, blue with a white check.
+pub fn profile_badge(ui: &mut Ui, center: Vec2, size: f32) {
+    let mut p = ui.painter();
+    p.fill(Rect::from_center_size(center, Vec2::splat(size * 0.62)), Corner::Capsule, Color::WHITE);
+    p.icon(center, size, Icon::VerifiedBadge, Color::hex(0x0d72ea));
+}
+
 /// Draws the explicit-content badge at the start of `a` and returns the
 /// horizontal offset for the following text.
 pub fn explicit_badge(ui: &mut Ui, a: Rect) -> f32 {
@@ -562,8 +572,16 @@ pub fn draw_bio(
     clicked
 }
 
+/// Tells screen readers that the text in `a` is a title, so that they can jump to it.
+pub fn mark_heading(ui: &mut Ui, a: Rect, s: &str) {
+    let id = ui.make_id(("heading", s));
+    if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Heading, a) {
+        n.label(s);
+    }
+}
 pub fn heading(ui: &mut Ui, s: &str) {
     let a = row(ui, 35.);
+    mark_heading(ui, a, s);
     text(ui, a, s, 22., Weight::Bold, WHITE)
 }
 pub fn para(ui: &mut Ui, s: &str) {
@@ -577,7 +595,7 @@ pub fn hit(ui: &mut Ui, key: impl Hash, a: Rect, label: &str) -> (Response, f32)
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer
     }
-    ui.ctx.focusable(id);
+    ui.focusable(id);
     if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Button, a) {
         n.label(label);
     }
@@ -586,6 +604,12 @@ pub fn hit(ui: &mut Ui, key: impl Hash, a: Rect, label: &str) -> (Response, f32)
         .animate_bool(id.with("hover"), r.hovered, Tuning::SNAP);
     ui.focus_ring(id, a, 12.);
     (r, t)
+}
+/// [`hit`] for a line of a list, which also shows that the keyboard is on it.
+pub fn hit_line(ui: &mut Ui, key: impl Hash, a: Rect, label: &str) -> (Response, f32) {
+    let (r, h) = hit(ui, key, a, label);
+    let on = ui.ctx.shows_focus(r.id);
+    (r, if on { 1. } else { h })
 }
 pub fn press(ui: &mut Ui, r: &Response) -> f32 {
     ui.ctx
@@ -655,6 +679,22 @@ pub fn download_ring(p: &mut Painter<'_>, center: Vec2, radius: f32, width: f32,
         p.arc(center, radius, width, start, sweep, color.lerp(Color::WHITE, 0.12), color);
     }
 }
+/// Solid download circle with a down arrow, centered at `center`.
+pub fn download_glyph(p: &mut Painter<'_>, center: Vec2, radius: f32, fill: Color, arrow: Color) {
+    let (cx, cy) = (center.x, center.y);
+    p.fill(
+        Rect::from_center_size(center, Vec2::splat(radius * 2.)),
+        Corner::Capsule,
+        fill,
+    );
+    let top = cy - radius * 0.42;
+    let bottom = cy + radius * 0.40;
+    let (dx, dy, width) = (radius * 0.34, radius * 0.34, radius * 0.194);
+    p.line(vec2(cx, top), vec2(cx, bottom), width, arrow);
+    p.line(vec2(cx - dx, bottom - dy), vec2(cx, bottom), width, arrow);
+    p.line(vec2(cx + dx, bottom - dy), vec2(cx, bottom), width, arrow);
+}
+
 /// Draws Spotify's round download button in `a`. Returns whether it was pressed.
 pub fn download_button(ui: &mut Ui, key: impl Hash, a: Rect, state: DownloadButton) -> bool {
     let (label, tip) = state.labels();
@@ -663,7 +703,7 @@ pub fn download_button(ui: &mut Ui, key: impl Hash, a: Rect, state: DownloadButt
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer
     }
-    ui.ctx.focusable(id);
+    ui.focusable(id);
     if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Button, a) {
         n.label(&label);
     }
@@ -685,7 +725,7 @@ pub fn download_button(ui: &mut Ui, key: impl Hash, a: Rect, state: DownloadButt
         ui.ctx.request_repaint_after(Duration::from_millis(33));
     }
     let side = a.width().min(a.height());
-    let scale = 1. + 0.04 * h - 0.08 * d;
+    let scale = 1. - 0.08 * d;
     let mid = a.center();
     let spin = ui.ctx.time as f32 * 2.4;
     let ink = text_color();
@@ -701,18 +741,7 @@ pub fn download_button(ui: &mut Ui, key: impl Hash, a: Rect, state: DownloadButt
         }
         DownloadButton::Done => {
             let radius = side * 0.30 * scale;
-            p.fill(
-                Rect::from_center_size(mid, Vec2::splat(radius * 2.)),
-                Corner::Capsule,
-                SPOTIFY_GREEN.lerp(Color::WHITE, 0.12 * h),
-            );
-            let (cx, cy) = (mid.x, mid.y);
-            let top = cy - radius * 0.42;
-            let bottom = cy + radius * 0.40;
-            let (dx, dy, width) = (radius * 0.34, radius * 0.34, side * 0.058);
-            p.line(vec2(cx, top), vec2(cx, bottom), width, ink);
-            p.line(vec2(cx - dx, bottom - dy), vec2(cx, bottom), width, ink);
-            p.line(vec2(cx + dx, bottom - dy), vec2(cx, bottom), width, ink);
+            download_glyph(&mut p, mid, radius, SPOTIFY_GREEN.lerp(Color::WHITE, 0.12 * h), ink);
         }
     }
     r.clicked()
@@ -809,11 +838,12 @@ pub fn play_in(ui: &mut Ui, key: impl Hash, a: Rect, on: bool, loading: bool, pl
     p.shadow(b, Corner::Capsule, 12., Color::black(0.28 * op));
     p.gradient(b, Corner::Capsule, top, bottom, vec2(0.25, 1.));
     if !loading {
+        let icon = a.width().min(a.height()) * 0.55;
         for (i, k) in [(Icon::Pause, t), (Icon::Play, 1. - t)] {
             if k > 0.01 {
                 p.icon(
                     a.center(),
-                    b.width() * 0.55 * (0.6 + k * 0.4),
+                    icon * (0.6 + k * 0.4),
                     i,
                     fg.fade(k.min(1.)),
                 )
@@ -891,10 +921,40 @@ pub fn pill(ui: &mut Ui, key: impl Hash, a: Rect, s: &str, i: Option<Icon>, on: 
         );
         label.min.x += 23.;
     }
-    center(ui, label, s, 14., Weight::Semibold, c);
+    // Not `center`: a color that a style sheet gives the button is final, even if it is the usual
+    // white of the text around it.
+    draw_text(ui, label, s, 14., Weight::Semibold, c, true);
     r.clicked()
 }
-/// A button that is only an outline, as Spotify draws Follow.
+/// Height of the button that follows, and the size of its words.
+const FOLLOW: (f32, f32) = (28.8, 12.6);
+/// Width of [`follow_button`] once it is still.
+pub fn follow_width(ui: &mut Ui, on: bool) -> f32 {
+    ui.ctx.measure(if on { tr("Following|done") } else { tr("Follow") }, FOLLOW.1, Weight::Bold).x + FOLLOW.0
+}
+/// The outlined button Spotify follows people and podcasts with. `at` is its left end, or its right
+/// end with `ends` set. Returns its width and whether it was pressed.
+pub fn follow_button(ui: &mut Ui, key: impl Hash, at: Vec2, ends: bool, on: bool) -> (f32, bool) {
+    let id = ui.make_id(&key);
+    let t = ui.ctx.animate_bool(id.with("followed"), on, Tuning::SNAP).clamp(0., 1.);
+    let (no, yes) = (follow_width(ui, false), follow_width(ui, true));
+    let w = no + (yes - no) * t;
+    let a = rect(if ends { at.x - w } else { at.x }, at.y - FOLLOW.0 * 0.5, w, FOLLOW.0);
+    let (r, h) = hit(ui, key, a, if on { tr("Following|done") } else { tr("Follow") });
+    let d = press(ui, &r);
+    let b = a.expand(0.6 * h - 0.9 * d);
+    ui.painter().stroke(b, Corner::Capsule, 1., muted_color().fade(0.66).lerp(text_color(), h));
+    // Wider than the button, so that the words are not cut while it grows.
+    let words = Rect::from_center_size(b.center(), vec2(no.max(yes), FOLLOW.0));
+    // One goes before the other comes.
+    for (s, k) in [(tr("Follow"), 1. - 2. * t), (tr("Following|done"), 2. * t - 1.)] {
+        if k > 0.01 {
+            center(ui, words, s, FOLLOW.1, Weight::Bold, text_color().fade(k * (1. - 0.3 * d.clamp(0., 1.))))
+        }
+    }
+    (w, r.clicked())
+}
+/// A button that is only an outline.
 pub fn outline(ui: &mut Ui, key: impl Hash, a: Rect, s: &str) -> bool {
     let (r, h) = hit(ui, key, a, s);
     ui.painter().stroke(a.expand(h), Corner::Capsule, 1., muted_color().lerp(text_color(), h));
@@ -1014,6 +1074,7 @@ pub fn lower(ui: &mut Ui) {
 
 pub fn page_title(ui: &mut Ui, s: &str) {
     let a = row(ui, 40.);
+    mark_heading(ui, a, s);
     let size = if css::spotify() { 27. } else { 30. };
     text(ui, a, s, size, Weight::Bold, WHITE)
 }
@@ -1024,6 +1085,7 @@ pub fn section_size() -> f32 {
 }
 pub fn section_title(ui: &mut Ui, s: &str) {
     let a = row(ui, 32.);
+    mark_heading(ui, a, s);
     text(ui, a, s, section_size(), Weight::Bold, WHITE)
 }
 
@@ -1363,14 +1425,7 @@ impl Art {
             self.previous = None
         }
         let theme = css::active();
-        let solid_custom_bg = theme.has_custom_bg()
-            && theme.bg_top.map_or(true, |c| c.a >= 0.99)
-            && theme.bg_bottom.map_or(true, |c| c.a >= 0.99);
-        let wall_alpha = match theme.wallpaper_opacity {
-            Some(op) => op.clamp(0., 1.),
-            None if solid_custom_bg => 0.,
-            None => 1.,
-        };
+        let wall_alpha = theme.wallpaper_alpha();
         if theme.has_custom_bg()
             || self.wall.is_none()
             || (self.previous.is_none() && t < 1.)
@@ -1443,6 +1498,14 @@ impl Art {
         };
         ui.painter().image(a, 0., entry.id, uv, WHITE);
         true
+    }
+    /// Blurred backdrop of a cover already in the cache, for the mini player's glass.
+    pub(crate) fn mini_backdrop(&mut self, ctx: &Context, art: &ImageSet) -> Option<ImageId> {
+        let source = art.sources.iter().filter(|s| self.images.contains_key(&s.url))
+            .max_by_key(|s| s.width.or(s.height).unwrap_or(0))?;
+        let entry = self.images.get_mut(&source.url)?;
+        entry.seen = ctx.frame;
+        Some(entry.blur)
     }
     pub fn color(&self, art: &ImageSet) -> Option<u32> {
         urls(art).find_map(|u| self.images.get(&*u).map(|i| i.avg))

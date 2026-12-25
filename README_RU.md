@@ -192,7 +192,12 @@ Rustify также подготовлен для публикации в Linux-�
 
 Активность показывает название трека, исполнителя и прогресс воспроизведения. Для публичных треков и эпизодов Spotify нажатие на название или обложку открывает их в Spotify. Кнопка **GitHub** открывает [репозиторий Rustify](https://github.com/Davidonchik/rustify). Discord показывает эту кнопку только другим пользователям. При паузе или остановке активность исчезает. Когда воспроизведение продолжается, она снова показывает текущую позицию в треке. Кто её видит, зависит от настроек Activity Privacy в Discord.
 
-Spotify Connect сообщает о воспроизведении как об обычной сессии, поэтому прослушивания могут попадать в историю Spotify, Last.fm, Wrapped и интеграцию Discord от Spotify. Discord Rich Presence в Rustify показывает активность Rustify.
+Настройка **Показывать в Discord как** определяет, чью активность показывает Discord:
+
+- **Rustify** (по умолчанию): активность, описанная выше. Spotify Connect при этом использует приватную сессию, поэтому рядом не появляется карточка самого Spotify.
+- **Spotify**: обычная активность Spotify, её же читают сервисы вроде Lanyard. Сам Rustify в Discord ничего не отправляет. Привяжите Spotify в Discord в разделе **Интеграции**, включите там показ в статусе и не выключайте Spotify Connect (бета) в Rustify.
+
+В обоих случаях прослушивания могут попадать в историю Spotify, Last.fm и Wrapped.
 
 ## Spotify Connect (бета)
 
@@ -266,6 +271,10 @@ Spotify Connect включён по умолчанию. Он регистрир�
 - macOS: `~/Library/Application Support/rustify`
 
 Токены, ключи и `session.json` никогда не коммитятся в репозиторий.
+
+## Подпись кода
+
+Windows-сборки релизов собираются из этого публичного репозитория через GitHub Actions. Rustify подал заявку в SignPath Foundation на бесплатную подпись кода Windows-релизов: *Free code signing provided by SignPath.io, certificate by SignPath Foundation.* До одобрения заявки Windows-сборки публикуются без подписи. Политика подписи описана в [CODE_SIGNING.md](CODE_SIGNING.md).
 
 ## Ограничения
 

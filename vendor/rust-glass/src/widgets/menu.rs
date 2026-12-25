@@ -3,7 +3,7 @@
 use crate::accessibility::Role;
 use crate::animation::Tuning;
 use crate::color::Color;
-use crate::context::{Context, Cursor, Response, Sense};
+use crate::context::{Context, Cursor, Id, Response, Sense};
 use crate::geometry::{Rect, Vec2, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass};
@@ -53,19 +53,28 @@ impl Widget for MenuItem<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let w = ui.available_width();
         let mut r = ui.allocate_response(vec2(w, 36.0), Sense::Click);
-        ui.ctx.focusable(r.id);
+        ui.focusable(r.id);
         if let Some(n) = ui.access(r.id, Role::MenuItem, r.rect) {
             n.label(self.label);
             if self.checked {
                 n.selected(true);
             }
         }
-        // Press on the menu button, slide, release on an item.
-        if r.rect.contains(ui.ctx.pointer_or(vec2(-1.0, -1.0)))
-            && ui.ctx.input.released
-            && ui.ctx.input.press_origin != ui.ctx.pointer_or(Vec2::ZERO)
+        // Press on one item, slide, release on another. A press on anything else, such as the
+        // scroll bar, picks nothing.
+        let (origin, press) = (ui.ctx.input.press_origin, Id::new("menu-press"));
+        if r.pressed {
+            ui.ctx.set(press, Some(origin));
+        }
+        if ui.ctx.input.released
+            && !ui.ctx.input.canceled
+            && !ui.ctx.ghost
+            && ui.enabled
             && ui.opacity > 0.6
-            && (ui.ctx.input.press_origin - ui.ctx.pointer_or(Vec2::ZERO)).length() > 12.0
+            && ui.ctx.get::<Option<Vec2>>(press) == Some(origin)
+            && ui.ctx.input.pointer.is_some_and(|p| {
+                r.rect.intersect(ui.clip).contains(p) && (origin - p).length() > 12.0
+            })
         {
             r.clicked = true;
         }
@@ -148,7 +157,7 @@ impl<'a> MenuButton<'a> {
         let cw = if self.chevron { 18.0 } else { 0.0 };
         let w = if has_text { (l.size.x + iw + gap + cw + 30.0).max(self.min_width) } else { h };
         let r = ui.allocate_response(vec2(w, h), Sense::Click);
-        ui.ctx.focusable(r.id);
+        ui.focusable(r.id);
         if r.hovered {
             ui.ctx.cursor = Cursor::Pointer;
         }
@@ -273,4 +282,80 @@ pub fn context_menu(ctx: &mut Context, target: &Response, width: f32, f: impl Fn
     }
     let at: Vec2 = ctx.get(id);
     popup(ctx, id, Rect::from_center_size(at, Vec2::splat(18.0)), width, f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Event, Key};
+    use crate::widgets::panel::region;
+
+    #[test]
+    fn only_a_press_on_an_item_picks_the_one_it_ends_on() {
+        let names: Vec<String> = (0..12).map(|i| format!("Item {i}")).collect();
+        let options: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut ctx, mut selected) = (Context::new(), 0);
+        ctx.set_accessibility(true);
+        let mut frames = |ctx: &mut Context, events: &[Event]| {
+            for ev in events {
+                ctx.begin_frame(vec2(400.0, 400.0), 1.0, ctx.time + 1.0 / 60.0, std::slice::from_ref(ev));
+                region(ctx, "page", crate::geometry::rect(0.0, 0.0, 400.0, 400.0), |ui| {
+                    ComboBox::new(&mut selected, &options).max_height(180.0).show(ui);
+                });
+                ctx.end_frame();
+            }
+            selected
+        };
+        let at = |ctx: &Context, label: &str| ctx.access_nodes().iter().rfind(|n| n.label == label).unwrap().rect;
+        let rest = vec![Event::Focus(true); 90];
+        frames(&mut ctx, &rest);
+        frames(&mut ctx, &[Event::PointerMoved(vec2(60.0, 15.0)), Event::PointerDown, Event::PointerUp]);
+        frames(&mut ctx, &rest);
+        let (first, third) = (at(&ctx, "Item 0"), at(&ctx, "Item 2"));
+
+        // Drag the scroll bar and let go of it over an item.
+        let bar = vec2(first.max.x - 3.0, first.min.y + 12.0);
+        let pull = Event::PointerMoved(bar + vec2(0.0, 30.0));
+        frames(&mut ctx, &[Event::PointerMoved(bar), Event::PointerDown, pull.clone(), pull]);
+        assert!(at(&ctx, "Item 0").min.y < first.min.y - 1.0, "the list scrolls");
+        assert_eq!(frames(&mut ctx, &[Event::PointerMoved(third.center()), Event::PointerUp]), 0);
+        assert!(ctx.access_nodes().iter().any(|n| n.label == "Item 2"), "and stays open");
+
+        // From one item to another.
+        frames(&mut ctx, &[Event::PointerMoved(bar + vec2(0.0, 30.0)), Event::Scroll(vec2(0.0, 900.0))]);
+        frames(&mut ctx, &rest);
+        let slide = [Event::PointerMoved(first.center()), Event::PointerDown, Event::PointerMoved(third.center()), Event::PointerUp];
+        assert_eq!(frames(&mut ctx, &slide), 2);
+    }
+
+    #[test]
+    fn a_closing_combo_box_does_not_react() {
+        for (escape, want) in [(false, 1), (true, 0)] {
+            let (mut ctx, mut selected) = (Context::new(), 0);
+            ctx.set_accessibility(true);
+            let mut frame = |ctx: &mut Context, ev: &[Event]| {
+                ctx.begin_frame(vec2(400.0, 400.0), 1.0, ctx.time + 1.0 / 60.0, ev);
+                region(ctx, "page", crate::geometry::rect(0.0, 0.0, 400.0, 400.0), |ui| {
+                    ComboBox::new(&mut selected, &["One", "Two"]).show(ui);
+                });
+                ctx.end_frame();
+            };
+            frame(&mut ctx, &[]);
+            for ev in [Event::PointerMoved(vec2(60.0, 15.0)), Event::PointerDown, Event::PointerUp] {
+                frame(&mut ctx, &[ev]);
+            }
+            for _ in 0..90 {
+                frame(&mut ctx, &[]);
+            }
+            let two = ctx.access_nodes().iter().find(|n| n.label == "Two").unwrap().rect.center();
+            frame(&mut ctx, &[Event::PointerMoved(two)]);
+            if escape {
+                frame(&mut ctx, &[Event::Key(Key::Escape)]);
+            }
+            for ev in [Event::PointerDown, Event::PointerUp] {
+                frame(&mut ctx, &[ev]);
+            }
+            assert_eq!(selected, want, "escape: {escape}");
+        }
+    }
 }

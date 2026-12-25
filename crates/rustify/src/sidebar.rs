@@ -4,8 +4,7 @@ use super::*;
 use changes::Change;
 use menus::Menu;
 use rust_glass::geometry::lerp;
-use spotify::{PANEL, RAISED};
-use std::hash::Hash;
+use spotify::{card_color, panel_color};
 
 const WIDTH: f32 = 378.;
 const NARROWEST: f32 = 252.;
@@ -80,19 +79,10 @@ fn sliding_text(ui: &mut Ui, key: &str, a: Rect, s: &str, size: f32) {
     ui.painter().text(vec2(a.left() - x, y), &l, text_color());
     let edge = |x| rect(x, a.top(), 16., a.height());
     let left = (x / 16.).min(1.);
-    ui.painter().gradient(edge(a.right() - 16.), 0., PANEL.fade(0.), PANEL, vec2(1., 0.));
-    ui.painter().gradient(edge(a.left()), 0., PANEL.fade(left), PANEL.fade(0.), vec2(1., 0.));
+    let panel = panel_color();
+    ui.painter().gradient(edge(a.right() - 16.), 0., panel.fade(0.), panel, vec2(1., 0.));
+    ui.painter().gradient(edge(a.left()), 0., panel.fade(left), panel.fade(0.), vec2(1., 0.));
     ui.clip = clip
-}
-/// The outlined button for an artist, `right` aligned. Returns its width and whether it was pressed.
-fn follow_button(ui: &mut Ui, key: impl Hash, right: f32, mid: f32, on: bool) -> (f32, bool) {
-    let label = if on { tr("Following") } else { tr("Follow") };
-    let w = ui.ctx.measure(label, SMALL, Weight::Bold).x + 28.8;
-    let a = rect(right - w, mid - 14.4, w, 28.8);
-    let (r, h) = hit(ui, key, a, label);
-    ui.painter().stroke(a.expand(h * 0.5), Corner::Capsule, 1., muted_color().fade(0.8).lerp(text_color(), h));
-    center(ui, a, label, SMALL, Weight::Bold, WHITE);
-    (w, r.clicked())
 }
 /// Where the menu button of a row is.
 fn row_menu(b: Rect) -> Rect {
@@ -172,7 +162,7 @@ impl Desk {
         if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Slider, a) {
             n.label(tr("Panel width")).numeric(side.width().into(), NARROWEST.into(), WIDTH.into(), None);
         }
-        ui.ctx.focusable(id)
+        ui.focusable(id)
     }
     /// What is open next to the page: the song that plays, the queue, or devices.
     pub fn side_panel(&mut self, ui: &mut Ui) {
@@ -308,9 +298,13 @@ impl Desk {
                 } else if r.clicked() && on {
                     self.toggle()
                 } else if r.clicked() {
-                    match Route::link(&i.uri) {
-                        Some(route) => self.play_route(ui.ctx, route),
-                        None => self.open(ui.ctx, &i.uri),
+                    if rustify_core::dj::is_uri(&i.uri) {
+                        self.toggle_dj(ui.ctx);
+                    } else {
+                        match Route::link(&i.uri) {
+                            Some(route) => self.play_route(ui.ctx, route),
+                            None => self.open(ui.ctx, &i.uri),
+                        }
                     }
                 }
             }
@@ -446,7 +440,7 @@ impl Desk {
     }
     /// The title of a card and the link on its right. Returns whether that was pressed.
     fn card_head(&mut self, ui: &mut Ui, a: Rect, title: &str, link: Option<&str>) -> bool {
-        ui.painter().fill(a, 7.2, RAISED);
+        ui.painter().fill(a, 7.2, card_color());
         let line = sub(a, PAD, 17.4, a.width() - 2. * PAD, 22.);
         let size = link.map_or(0., |l| ui.ctx.measure(l, SMALL, Weight::Bold).x + 1.);
         text(ui, sub(line, 0., 0., line.width() - size - 8., 22.), title, TEXT, Weight::Bold, WHITE);
@@ -458,13 +452,13 @@ impl Desk {
         let bio = strip_html(&p.bio);
         let bio = (!bio.is_empty()).then(|| clamp(ui, &bio, SMALL, Weight::Regular, w - 2. * PAD, 3));
         let on = self.saved(&p.uri);
-        let button = ui.ctx.measure(if on { tr("Following") } else { tr("Follow") }, SMALL, Weight::Bold).x + 28.8;
+        let button = follow_width(ui, on);
         let listeners = tf("{count} monthly listeners", &[("count", &format_count(p.monthly_listeners))]);
         // In a narrow panel this takes more than one line.
         let listeners = clamp(ui, &listeners, TEXT, Weight::Regular, w - 2. * PAD - button - 10., 3);
         let more = (listeners.size.y - 20.).max(0.);
         let a = row(ui, photo + 81. + more + bio.as_ref().map_or(0., |l| l.size.y + 20.));
-        ui.painter().fill(a, 7.2, RAISED);
+        ui.painter().fill(a, 7.2, card_color());
         let pic = sub(a, 0., 0., w, photo);
         // Only its upper corners are round. The lower ones lie outside of the clip.
         let clip = ui.clip;
@@ -477,7 +471,7 @@ impl Desk {
             self.open_artist_modal(&p.uri, ui.ctx.time)
         }
         let b = sub(a, PAD, photo, w - 2. * PAD, 81.);
-        if follow_button(ui, "follow", b.right(), b.top() + 55.7 + more * 0.5, on).1 {
+        if follow_button(ui, "follow", vec2(b.right(), b.top() + 55.7 + more * 0.5), true, on).1 {
             self.follow(ui.ctx, p, !on)
         }
         let name = ui.ctx.measure(&p.name, TEXT, Weight::Bold).x.min(b.width() - 24.);
@@ -517,7 +511,7 @@ impl Desk {
             let mut w = b.width();
             if let Some(Page::Artist(page)) = lead.filter(|l| matches!(l, Page::Artist(p) if Some(p.uri.as_str()) == uri)) {
                 let on = self.saved(&page.uri);
-                let (size, pressed) = follow_button(ui, ("credit-follow", n), b.right(), b.top() + 21., on);
+                let (size, pressed) = follow_button(ui, ("credit-follow", n), vec2(b.right(), b.top() + 21.), true, on);
                 if pressed {
                     self.follow(ui.ctx, page, !on)
                 }

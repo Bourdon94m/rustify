@@ -59,6 +59,9 @@ impl Route {
         }
         let k = parts.next()?;
         let id = parts.next()?;
+        if k == "user" && parts.clone().next().is_none() {
+            return Some(Self::User(format!("spotify:user:{}", person(id)?)));
+        }
         if id.is_empty()
             || !id
                 .chars()
@@ -68,9 +71,6 @@ impl Route {
         }
         if k == "user" && parts.next() == Some("folder") {
             return Some(Self::Library(uri));
-        }
-        if k == "user" {
-            return Some(Self::User(uri));
         }
         matches!(
             k,
@@ -91,6 +91,22 @@ impl Route {
             )
         })
     }
+}
+
+/// The name in a link to a profile. It may hold any letter, which links write as `%C3%A9`.
+fn person(id: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut rest = id.bytes();
+    while let Some(b) = rest.next() {
+        out.push(if b == b'%' {
+            let hex = [rest.next()?, rest.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            b
+        });
+    }
+    let name = String::from_utf8(out).ok()?;
+    (!name.is_empty() && !name.contains(|c: char| c.is_control() || c.is_whitespace() || "/:?#%".contains(c))).then_some(name)
 }
 
 #[derive(Clone)]
@@ -321,6 +337,15 @@ pub enum CloseBehavior {
     MinimizeToTray,
     Quit,
 }
+/// Whose activity Discord shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DiscordSource {
+    /// Rustify's own, sent to the Discord app on this computer.
+    #[default]
+    Rustify,
+    /// The one Discord gets from the Spotify account. Services like Lanyard read it too.
+    Spotify,
+}
 /// How the library column shows what is saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LibraryView {
@@ -337,6 +362,12 @@ impl LibraryView {
         (Self::CompactGrid, "Compact grid", Icon::GridSmall),
         (Self::Grid, "Default grid", Icon::Grid),
     ];
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::List if css::spotify() => Icon::Listing,
+            _ => Self::ALL[self as usize].2,
+        }
+    }
 }
 /// Order of the library. Pinned entries stay on top in all of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -482,6 +513,7 @@ pub struct Extras {
     pub played: Vec<RecentItem>,
     pub discord: bool,
     pub discord_migrated: bool,
+    pub discord_source: DiscordSource,
     pub canvas: bool,
     pub reduce: bool,
     /// The library is folded to covers.
@@ -512,6 +544,10 @@ pub struct Extras {
     pub hotkeys: bool,
     pub no_connect: bool,
     pub custom_css: bool,
+    /// Element color overrides shared by both interface versions.
+    #[serde(default)]
+    pub colors: crate::css::ThemeColors,
+    pub glass: glass::GlassStyle,
     pub skip_dj_speech: bool,
     #[serde(default)]
     pub dj_access: Option<bool>,
@@ -607,6 +643,14 @@ impl Extras {
     /// Rich Presence is on by default now that Rustify ships a built-in Discord
     /// application. Existing configs predate the marker and migrate once;
     /// turning the toggle off afterwards is preserved.
+    /// Whether Rustify sends its own activity to Discord.
+    pub fn own_presence(&self) -> bool {
+        self.discord && self.discord_source == DiscordSource::Rustify
+    }
+    /// Spotify passes on what plays to Discord unless the session is private.
+    pub fn private_session(&self) -> bool {
+        !self.discord || self.discord_source == DiscordSource::Rustify
+    }
     pub fn migrate_discord_default(&mut self) -> bool {
         if self.discord_migrated {
             return false;
@@ -713,6 +757,8 @@ pub struct View {
     pub library_typing: bool,
     pub library_focus: bool,
     pub library_query: String,
+    /// Text filtering the settings rows.
+    pub settings_query: String,
     /// The button that the menu of sort orders and views grows from.
     pub library_sort: Rect,
     /// The list that played last, and since when which ones did. Spotify learns that later.
@@ -725,6 +771,8 @@ pub struct View {
     pub library_open: bool,
     /// The window is too narrow for the library to open at all, as in a small tile.
     pub library_stuck: bool,
+    /// The column has Liked Songs above the list, so that leaves them out.
+    pub liked_apart: bool,
     /// Where the edge of the library was drawn, and how far it is dragged, past limits too.
     pub library_edge: Rect,
     pub library_pull: f32,
@@ -736,14 +784,15 @@ pub struct View {
     pub home_prev: Option<HomeData>,
     pub home_dir: f32,
     pub home_at: f64,
-    /// Glass that floats over the page: the player, and the search field of the rail.
-    pub floating: [Rect; 2],
+    /// Glass that floats over the page: the player, and the parts of the line above the page.
+    pub floating: [Rect; 4],
     /// How far the page is scrolled.
     pub page_scroll: f32,
     /// Horizontal shelf being dragged, and the momentum after letting go.
     pub strip_drag: Option<StripDrag>,
     pub strip_inertia: Option<StripInertia>,
     /// The line of buttons in the head of a list, where the Spotify version puts its sort order.
+    /// What the buttons in the head of a page leave of their line.
     pub head_actions: Rect,
     /// What the sidebar showed last, and what fades out of it since `pane_at`.
     pub pane_seen: Option<Pane>,
@@ -765,6 +814,7 @@ pub struct View {
     pub more: Rect,
     pub more_has_volume: bool,
     pub local_filter: String,
+    pub files_tab: u8,
     pub pane: Pane,
     pub last_pane: Pane,
     pub expanded: bool,
@@ -774,9 +824,13 @@ pub struct View {
     pub menu_time: f64,
     pub menu_focus: bool,
     pub menu_exit: Option<menus::MenuExit>,
+    /// What the keyboard opened the menu from, which gets the focus back.
+    pub menu_from: Option<Id>,
     pub submenu: Option<menus::Submenu>,
     pub submenu_pos: Vec2,
     pub submenu_time: f64,
+    /// The line of the menu it belongs to.
+    pub submenu_from: Option<Id>,
     pub right_targets: Vec<(Rect, menus::Menu)>,
     /// How many of them belong to the page, and so lie under the player.
     pub page_targets: usize,
@@ -792,12 +846,19 @@ pub struct View {
     pub cache_bytes: Option<u64>,
     pub scanning: bool,
     pub rescan: bool,
+    /// The settings could not be written the last time.
+    pub unsaved: bool,
     pub error_serial: u64,
     pub empty_next_serial: u64,
     pub finished: u64,
     pub saved_at: f64,
     pub snapshot_ready: bool,
     pub last_presence: Option<(String, i64)>,
+    /// Whether Discord gets Rustify's own activity. The settings can be ahead of it, see
+    /// `Desk::discord_changed`.
+    pub own_presence: bool,
+    pub discord_changed: Option<std::time::Instant>,
+    pub discord_due: Option<std::time::Instant>,
     pub pending_play: Option<Route>,
     pub restore: Option<Route>,
     pub started: bool,
@@ -817,6 +878,7 @@ pub struct View {
     pub rendering_old: bool,
     pub search_history_open: bool,
     pub search_rect: Rect,
+    pub search_id: Option<Id>,
     pub history_searches: Vec<RecentItem>,
     pub history_loading: bool,
     pub history_at: f64,
@@ -877,25 +939,27 @@ pub struct View {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ListKind {
     Tracks,
-    Cards,
+    /// Covers close to `wish` wide, `gap` apart.
+    Cards { wish: f32, gap: f32 },
 }
 impl ListKind {
     /// Items in a row and the height of a row, in a list this wide.
     pub fn rows(self, width: f32) -> (usize, f32) {
         match self {
             Self::Tracks => (1, 60.),
-            Self::Cards => {
-                let (count, gap, w) = card_columns(width);
-                (count, w + 59. + gap)
+            Self::Cards { wish, gap } => {
+                let (count, _, h) = tiles(width, wish, gap);
+                (count, h + gap + 2.)
             }
         }
     }
 }
-/// Number of cards in a row of this width, the gap and the width of a card.
-pub fn card_columns(width: f32) -> (usize, f32, f32) {
-    let count = (width / 166.).floor().clamp(3., 10.) as usize;
-    let gap = 18.;
-    (count, gap, (width + gap) / count as f32 - gap)
+/// Covers about `wish` wide with their names below, as many in a row as fit: their number, the
+/// width of one, and its height with the name.
+pub fn tiles(width: f32, wish: f32, gap: f32) -> (usize, f32, f32) {
+    let count = ((width + gap) / (wish + gap)).round().max(2.) as usize;
+    let size = (width + gap) / count as f32 - gap;
+    (count, size, size + 46.)
 }
 /// A scroll position that stays at the same item when the width changes, and
 /// with it the number of cards in a row.
@@ -1032,23 +1096,11 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 fn ago_key(lang: Language, n: i64, unit: &str) -> String {
-    let one = match lang {
-        Language::Russian => n % 10 == 1 && n % 100 != 11,
-        _ => n == 1,
-    };
-    let few = matches!(lang, Language::Russian | Language::Polish) && {
-        let last = n % 10;
-        let last2 = n % 100;
-        (2..=4).contains(&last) && !(12..=14).contains(&last2)
-    };
-    if one {
-        format!("{{count}} {unit} ago")
-    } else if few {
-        format!("{{count}} {unit}s few ago")
-    } else if matches!(lang, Language::Russian | Language::Polish) {
-        format!("{{count}} {unit}s many ago")
-    } else {
-        format!("{{count}} {unit}s ago")
+    match i18n::plural(lang, n.unsigned_abs()) {
+        i18n::Plural::One => format!("{{count}} {unit} ago"),
+        i18n::Plural::Few => format!("{{count}} {unit}s few ago"),
+        i18n::Plural::Many if matches!(lang, Language::Russian | Language::Polish) => format!("{{count}} {unit}s many ago"),
+        i18n::Plural::Many => format!("{{count}} {unit}s ago"),
     }
 }
 
@@ -1092,11 +1144,12 @@ pub fn format_added_at(iso: &str) -> String {
 
 pub fn sidebar_index(route: &Route) -> Option<usize> {
     match route {
-        Route::Search(_) => Some(0),
-        Route::Home(_) => Some(1),
-        Route::Recents(_) => Some(2),
-        Route::Files => Some(3),
-        Route::Library(_) => Some(4),
+        Route::Home(_) => Some(0),
+        Route::Search(_) => Some(1),
+        Route::Library(_) => Some(2),
+        Route::Item(u, _) if u == LIKED => Some(3),
+        Route::Recents(_) => Some(4),
+        Route::Files => Some(5),
         _ => None,
     }
 }
@@ -1153,7 +1206,10 @@ mod tests {
     use super::*;
     #[test]
     fn a_place_stays_at_its_item_through_widths() {
-        let list = Some((ListKind::Cards, 57.));
+        let cards = ListKind::Cards { wish: 168., gap: 18. };
+        let (count, height) = cards.rows(1000.);
+        assert!(count == 5 && (height - 251.6).abs() < 0.01, "as the page draws them: {count}, {height}");
+        let list = Some((cards, 57.));
         let mut p = Place::default();
         p.scrolled(4000.);
         p.laid_out(list, 1076.);
@@ -1164,7 +1220,7 @@ mod tests {
             p.resized(w as f32);
             p.scrolled(p.y);
             p.laid_out(list, w as f32);
-            let (count, height) = ListKind::Cards.rows(w as f32);
+            let (count, height) = cards.rows(w as f32);
             let top = 57. + (item / count) as f32 * height;
             assert!((p.y - top).abs() <= height * 0.51, "width {w}");
             assert_eq!(p.item, Some(item));
@@ -1230,6 +1286,17 @@ mod tests {
         assert!(legacy.discord);
     }
     #[test]
+    fn discord_shows_one_activity_at_a_time() {
+        let mut e: Extras = serde_json::from_str("{\"discord\":true}").unwrap();
+        assert_eq!(e.discord_source, DiscordSource::Rustify);
+        assert!(e.own_presence() && e.private_session());
+        e.discord_source = DiscordSource::Spotify;
+        let mut e: Extras = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+        assert!(!e.own_presence() && !e.private_session());
+        e.discord = false;
+        assert!(!e.own_presence() && e.private_session());
+    }
+    #[test]
     fn links() {
         assert_eq!(
             Route::link("https://open.spotify.com/intl-de/album/abcdef?si=x"),
@@ -1240,6 +1307,13 @@ mod tests {
             Some(Route::item(LIKED))
         );
         assert_eq!(Route::link("other:track:abc"), None);
+        let person = |name: &str| Some(Route::User(format!("spotify:user:{name}")));
+        assert_eq!(Route::link("https://open.spotify.com/user/electropos%C3%A9?si=x"), person("electroposé"));
+        assert_eq!(Route::link("spotify:user:electroposé"), person("electroposé"));
+        assert_eq!(Route::link("spotify:user:some.one_1"), person("some.one_1"));
+        for bad in ["spotify:user:", "spotify:user:a%2Fb", "spotify:user:a%4", "spotify:user:a%FF"] {
+            assert_eq!(Route::link(bad), None, "{bad}");
+        }
         assert_eq!(
             Route::link("spotify:user:a:folder:b"),
             Some(Route::Library("spotify:user:a:folder:b".into()))

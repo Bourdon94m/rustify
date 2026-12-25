@@ -501,6 +501,10 @@ impl Desk {
                 self.v.expanded = false;
                 self.v.fullscreen = false
             }
+            // The bar that has it otherwise is gone by now.
+            if t > 0.5 && !css::spotify() && !self.v.fullscreen {
+                self.dj_button(sub(a, a.width() - 40., 0., 40., 40.))
+            }
             let (label, uri) = (self.audio.context_label.clone(), self.audio.context_uri.clone());
             if !label.is_empty() && link_text_ex(ui, "from", sub(a, 48., 0., a.width() - 96., 40.), &self.source_line(), 14., Weight::Medium, MUTED).0 && !uri.is_empty() {
                 self.v.expanded = false;
@@ -682,7 +686,7 @@ impl Desk {
         let pic = sub(b, 0., 0., 56., 56.);
         self.cover(ui, pic, &p.art, true, Icon::User);
         let on = self.saved(&p.uri);
-        let label = if on { tr("Following") } else { tr("Follow") };
+        let label = if on { tr("Following|done") } else { tr("Follow") };
         let follow = ui.ctx.measure(label, 13., Weight::Semibold).x + 26.;
         let name = sub(b, 68., 5., w - 76. - follow, 22.);
         let (open, menu) = link_text_ex(ui, "artist", name, &p.name, 16., Weight::Semibold, WHITE);

@@ -274,6 +274,8 @@ struct Parked {
     gpu: Gpu,
     config: wgpu::SurfaceConfiguration,
     renderer: Option<Renderer>,
+    maximized: bool,
+    fullscreen: bool,
 }
 
 fn round_corners(window: &Window, caps: &wgpu::SurfaceCapabilities, config: &mut wgpu::SurfaceConfiguration, radius: f32) -> f32 {
@@ -456,7 +458,7 @@ fn run_on(el: EventLoop<HostEvent>, options: Options, app: impl App + 'static) -
 }
 
 impl<A: App> Host<A> {
-    fn open_window(&mut self, el: &ActiveEventLoop) -> Result<(Arc<Window>, accesskit_winit::Adapter), String> {
+    fn open_window(&mut self, el: &ActiveEventLoop, maximized: bool, fullscreen: bool) -> Result<(Arc<Window>, accesskit_winit::Adapter), String> {
         let o = &self.options;
         let attrs = Window::default_attributes()
             .with_decorations(self.app.decorations())
@@ -464,6 +466,8 @@ impl<A: App> Host<A> {
             .with_title(&o.title)
             .with_inner_size(LogicalSize::new(o.size.0, o.size.1))
             .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
+            .with_maximized(maximized)
+            .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
             // Shown after the first frame, so there is no flash.
             .with_visible(false);
         #[cfg(target_os = "linux")]
@@ -501,7 +505,7 @@ impl<A: App> Host<A> {
     }
 
     fn create(&mut self, el: &ActiveEventLoop) -> Result<Live, String> {
-        let (window, access) = self.open_window(el)?;
+        let (window, access) = self.open_window(el, false, false)?;
         let o = &self.options;
         let proxy = self.proxy.clone();
         self.ctx.set_waker(Waker(Arc::new(move || {
@@ -592,12 +596,13 @@ impl<A: App> Host<A> {
     /// Destroys the window and its surface, keeping what outlives them.
     fn park(&mut self) {
         let Some(Live { window, gpu, config, renderer, .. }) = self.live.take() else { return };
-        if window.fullscreen().is_none() {
+        let (maximized, fullscreen) = (window.is_maximized(), window.fullscreen().is_some());
+        if !maximized && !fullscreen {
             let size = window.inner_size().to_logical(window.scale_factor());
             self.options.size = (size.width, size.height);
         }
         self.app.window_dropped();
-        self.parked = Some(Parked { gpu, config, renderer });
+        self.parked = Some(Parked { gpu, config, renderer, maximized, fullscreen });
         self.events = abandoned_input();
         self.ctx.set_accessibility(false);
         self.window_dark = None;
@@ -607,7 +612,7 @@ impl<A: App> Host<A> {
     /// Opens the window again after [`Self::hide`] destroyed it.
     fn reopen(&mut self, el: &ActiveEventLoop) {
         let Some(mut p) = self.parked.take() else { return };
-        let opened = self.open_window(el).and_then(|(window, access)| {
+        let opened = self.open_window(el, p.maximized, p.fullscreen).and_then(|(window, access)| {
             let surface = p.gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
             let caps = surface.get_capabilities(&p.gpu.adapter);
             if !caps.formats.contains(&p.config.format) {
@@ -621,7 +626,7 @@ impl<A: App> Host<A> {
                 // Makes the first frame configure the surface.
                 p.config.width = 0;
                 self.app.host_window(window.clone());
-                let Parked { gpu, config, mut renderer } = p;
+                let Parked { gpu, config, mut renderer, .. } = p;
                 // GPU texture contents are stale after suspend; force a full redraw.
                 if let Some(r) = &mut renderer { r.invalidate_damage(); }
                 self.live = Some(Live { window, gpu, surface, config, renderer, raster: None, corner, cursor: Cursor::Default, access, ime: None });
@@ -956,7 +961,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         match ev.window_event {
             W::InitialTreeRequested => self.ctx.set_accessibility(true),
             W::ActionRequested(req) => {
-                if let Some((id, a)) = crate::accessibility::from_accesskit(&req) {
+                if let Some((id, a)) = crate::accessibility::from_accesskit(&req, self.ctx.access_nodes()) {
                     self.events.push(Event::Access(id, a));
                 }
             }
@@ -1068,7 +1073,19 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             },
             WindowEvent::Touch(t) => {
                 let p = t.location.to_logical::<f32>(ppp);
-                self.events.push(Event::Touch { finger: t.id, phase: t.phase, pos: vec2(p.x, p.y) });
+                self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
+                match t.phase {
+                    winit::event::TouchPhase::Started => self.events.push(Event::PointerDown),
+                    winit::event::TouchPhase::Moved => {}
+                    winit::event::TouchPhase::Ended => {
+                        self.events.push(Event::PointerUp);
+                        self.events.push(Event::PointerLeft);
+                    }
+                    winit::event::TouchPhase::Cancelled => {
+                        self.events.push(Event::PointerCanceled);
+                        self.events.push(Event::PointerLeft);
+                    }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
@@ -1115,7 +1132,8 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                         if let Some(t) = self.clipboard.as_mut().and_then(Clipboard::text) {
                             self.events.push(Event::Paste(t));
                         }
-                    } else {
+                    } else if !(event.repeat && k == Key::F11) {
+                        // Holding F11 would switch full screen on and off.
                         self.events.push(Event::Key(k));
                     }
                 }
@@ -1282,19 +1300,14 @@ fn open_url(u: &str) {
     }
     #[cfg(target_os = "windows")]
     let r = open_url_windows(u);
-    #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open")
+    // Something has to wait for the program, or it stays in the process list until this one ends.
+    #[cfg(not(target_os = "windows"))]
+    let r = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
         .arg(u)
         .spawn()
-        .map(|_| ());
-    // Needs an intent through JNI, which is not there yet.
+        .map(|mut child| drop(std::thread::spawn(move || child.wait())));
     #[cfg(target_os = "android")]
     let r = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::Unsupported));
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
-    let r = std::process::Command::new("xdg-open")
-        .arg(u)
-        .spawn()
-        .map(|_| ());
     if let Err(e) = r {
         log::warn!("could not open {u}: {e}");
     }

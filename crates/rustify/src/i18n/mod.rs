@@ -101,16 +101,16 @@ impl Language {
         {
             let env = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
                 .iter()
-                .find_map(|k| std::env::var(k).ok())
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
                 .unwrap_or_default();
             let locale = if env.is_empty() || env == "C" || env == "POSIX" {
+                // `AppleLocale` is the region, which sets the format of dates and numbers.
                 #[cfg(target_os = "macos")]
                 {
                     std::process::Command::new("defaults")
-                        .args(["read", "-g", "AppleLocale"])
+                        .args(["read", "-g", "AppleLanguages"])
                         .output()
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .map(|o| first_language(&String::from_utf8_lossy(&o.stdout)).to_owned())
                         .unwrap_or_default()
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -121,6 +121,12 @@ impl Language {
             Self::from_locale(&locale)
         }
     }
+}
+
+/// The first entry of a list as `defaults` prints it, one quoted language on each line.
+#[cfg(any(target_os = "macos", test))]
+fn first_language(list: &str) -> &str {
+    list.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').find(|s| !s.is_empty()).unwrap_or("")
 }
 
 type Catalog = HashMap<String, String>;
@@ -173,11 +179,55 @@ pub fn lookup(language: Language, key: &str) -> Option<&'static str> {
     catalog(language)?.get(key).map(String::as_str)
 }
 
-/// Translates a static UI key in the current language.
+/// Keys that render as `text` in the current language. Used by in-app search
+/// so both the shown translation and the original English label match.
+pub fn keys_for(text: &str) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    if let Some(map) = catalog(current()) {
+        for (key, value) in map {
+            if value.as_str() == text {
+                keys.push(key.as_str());
+            }
+        }
+    }
+    keys
+}
+
+/// Translates a static UI key in the current language. What follows a `|` tells apart uses of one
+/// English text that other languages word differently, and is not shown.
 pub fn tr<'a>(key: &'a str) -> &'a str {
     match lookup(current(), key) {
         Some(s) => s,
-        None => key,
+        None => key.split('|').next().unwrap_or(key),
+    }
+}
+
+/// Which form of a noun goes with `n`: for one, for a few, or for many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plural {
+    One,
+    Few,
+    Many,
+}
+pub fn plural(language: Language, n: u64) -> Plural {
+    let few = (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100));
+    match language {
+        Language::Russian if n % 10 == 1 && n % 100 != 11 => Plural::One,
+        Language::French if n == 0 => Plural::One,
+        _ if n == 1 => Plural::One,
+        Language::Russian | Language::Polish if few => Plural::Few,
+        _ => Plural::Many,
+    }
+}
+/// A number with its noun, from the templates `one` and `many`, where `{count}` is the number. The
+/// form for a few is in the catalogs under `many` with `|few` behind it.
+pub fn tn(one: &str, many: &str, n: u64) -> String {
+    let count = format_count(n);
+    let args = [("count", count.as_str())];
+    match plural(current(), n) {
+        Plural::One => tf(one, &args),
+        Plural::Few => tf(&format!("{many}|few"), &args),
+        Plural::Many => tf(many, &args),
     }
 }
 
@@ -202,9 +252,12 @@ pub fn label(text: &str) -> &str {
     }
 }
 
-/// Translates the generic part of a card subtitle: `Album`, `Track · Artist`
-/// or `2024 · Single`.
+/// Translates the generic part of a card subtitle: `Album`, `Track · Artist`, `2024 · Single`
+/// or `12 followers`.
 pub fn subtitle(text: &str) -> String {
+    if let Some(n) = text.strip_suffix(" followers").and_then(|n| n.parse().ok()) {
+        return tn("{count} follower", "{count} followers", n);
+    }
     match text.split_once(" · ") {
         Some((year, kind)) if year.bytes().all(|b| b.is_ascii_digit()) => {
             format!("{year} · {}", label(kind))
@@ -268,12 +321,44 @@ mod tests {
     }
 
     #[test]
+    fn the_first_language_of_macos_counts() {
+        let first = |list| Language::from_locale(first_language(list));
+        assert_eq!(first("(\n    \"en-PL\",\n    \"pl-PL\"\n)\n"), Language::English);
+        assert_eq!(first("(\n    \"ru-RU\",\n    en\n)\n"), Language::Russian);
+        assert_eq!(first("(\n    fr\n)\n"), Language::French);
+        assert_eq!(first(""), Language::English);
+    }
+
+    #[test]
     fn native_names_and_indices_round_trip() {
         assert_eq!(Language::Russian.native_name(), "Русский");
         assert_eq!(Language::Polish.native_name(), "Polski");
         for (i, language) in Language::ALL.into_iter().enumerate() {
             assert_eq!(language.index(), i);
             assert_eq!(Language::from_index(i), language);
+        }
+    }
+
+    #[test]
+    fn nouns_follow_their_number() {
+        use Plural::*;
+        let ru = [1, 2, 5, 11, 12, 21, 22, 111, 112].map(|n| plural(Language::Russian, n));
+        assert_eq!(ru, [One, Few, Many, Many, Many, One, Few, Many, Many]);
+        let pl = [1, 2, 5, 12, 21, 22].map(|n| plural(Language::Polish, n));
+        assert_eq!(pl, [One, Few, Many, Many, Many, Few]);
+        assert_eq!([0, 1, 2].map(|n| plural(Language::English, n)), [Many, One, Many]);
+        assert_eq!(lookup(Language::Russian, "{count} followers|few"), Some("{count} подписчика"));
+    }
+
+    /// A file saved in the wrong encoding has question marks where its letters were.
+    #[test]
+    fn no_letter_became_a_question_mark() {
+        for language in Language::ALL {
+            for (key, text) in catalog(language).into_iter().flatten() {
+                let letters: Vec<char> = text.chars().collect();
+                let lost = letters.windows(2).any(|w| w[0] == '?' && (w[1] == '?' || w[1].is_alphabetic()));
+                assert!(!lost, "{language:?} {key:?}: {text:?}");
+            }
         }
     }
 
@@ -287,7 +372,7 @@ mod tests {
             let map = catalog(language).expect("catalog");
             assert!(map.len() > 100, "{language:?} catalog too small");
             assert_eq!(map.len(), base.len(), "{language:?} key count");
-            for (key, translation) in base {
+            for key in base.keys() {
                 let value = map
                     .get(key)
                     .unwrap_or_else(|| panic!("{language:?} missing {key:?}"));
@@ -303,7 +388,7 @@ mod tests {
                 };
                 assert_eq!(
                     placeholders(key),
-                    placeholders(translation),
+                    placeholders(value),
                     "{language:?} placeholders for {key:?}"
                 );
             }
