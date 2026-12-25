@@ -6,6 +6,7 @@ use rust_glass::widgets::scroll::{scroll_to, set_scroll_offset};
 
 use super::nothing;
 use crate::Rustify;
+use crate::device::AudioOutputKind;
 use crate::kit::*;
 use crate::state::Repeat;
 
@@ -166,6 +167,33 @@ impl Rustify {
         ) {
             self.nav.player = false;
             self.nav.queue = false;
+            self.show_audio_outputs = false;
+            ui.ctx.request_relayout();
+        }
+        let outputs = sub(a, a.width() - TOUCH, 0.0, TOUCH, TOUCH);
+        ui.glass(
+            ui.make_id("outputs glass"),
+            outputs,
+            Corner::Capsule,
+            material,
+            false,
+        );
+        let color = if self.deck.output().is_some() {
+            ACCENT
+        } else {
+            WHITE
+        };
+        if icon_button(
+            ui,
+            "outputs",
+            outputs,
+            Icon::Devices,
+            22.0,
+            color,
+            "Audio output",
+        ) {
+            self.refresh_audio_outputs();
+            self.show_audio_outputs = true;
             ui.ctx.request_relayout();
         }
         let middle = sub(a, 56.0, 0.0, a.width() - 112.0, a.height());
@@ -185,6 +213,122 @@ impl Rustify {
             Weight::Semibold,
             WHITE,
         );
+    }
+
+    /// Where the sound can go, on a sheet over the player.
+    pub(super) fn audio_output_sheet(&mut self, ctx: &mut Context) {
+        if !self.show_audio_outputs {
+            return;
+        }
+        const ROW: f32 = 58.0;
+        const HEADER: f32 = 56.0;
+        let screen = ctx.screen;
+        let id = Id::new("audio-outputs");
+        let layer = ctx.layer(id, Order::Modal);
+        // Nothing below may be touched through the sheet.
+        ctx.interact(
+            id.with("block"),
+            screen,
+            Rect::EVERYTHING,
+            layer,
+            Sense::Hover,
+        );
+        let mut ui = Ui::new(ctx, layer, id, screen);
+        let ui = &mut ui;
+        ui.spacing = 0.0;
+        ui.painter().fill(screen, 0.0, Color::black(0.5));
+
+        // The first row leaves the choice to the system.
+        let outputs = self.audio_outputs.clone();
+        let rows = (outputs.len() + 1) as f32;
+        let height = (HEADER + rows * ROW + self.insets.bottom + 8.0)
+            .min(screen.height() - self.insets.top - TOUCH);
+        let top = screen.max.y - height;
+        let above = Rect {
+            min: screen.min,
+            max: vec2(screen.max.x, top),
+        };
+        if tap(ui, "dismiss", above, "Close audio output").0 {
+            self.show_audio_outputs = false;
+            ui.ctx.request_relayout();
+        }
+
+        // Reaches past the bottom of the screen, so that only the top corners show.
+        let sheet = Rect {
+            min: vec2(screen.min.x, top),
+            max: vec2(screen.max.x, screen.max.y + 22.0),
+        };
+        ui.painter().fill(sheet, 22.0, Color::hex(0x1a1528));
+        let bar = Rect::from_center_size(vec2(sheet.center().x, top + 12.0), vec2(36.0, 4.0));
+        ui.painter().fill(bar, Corner::Capsule, Color::white(0.3));
+        let a = Rect {
+            min: vec2(screen.min.x + self.insets.left, top),
+            max: vec2(
+                screen.max.x - self.insets.right,
+                screen.max.y - self.insets.bottom,
+            ),
+        };
+        centered(
+            ui,
+            sub(a, PAD, 22.0, a.width() - 2.0 * PAD, 26.0),
+            "Audio output",
+            18.0,
+            Weight::Bold,
+            WHITE,
+        );
+
+        let list = Rect {
+            min: vec2(a.min.x, top + HEADER),
+            max: a.max,
+        };
+        let chosen = self.deck.output();
+        ui.in_rect("list", list, |ui| {
+            ScrollArea::new().height(list.height()).show(ui, |ui| {
+                ui.spacing = 0.0;
+                let automatic = (None, Icon::Devices, "Automatic");
+                let found = outputs.iter().map(|o| {
+                    let icon = match o.kind {
+                        AudioOutputKind::Speaker => Icon::Volume,
+                        AudioOutputKind::Bluetooth => Icon::Bluetooth,
+                        AudioOutputKind::Wired => Icon::Music,
+                        AudioOutputKind::Usb => Icon::Link,
+                    };
+                    (Some(o.id), icon, o.name.as_str())
+                });
+                for (output, icon, name) in std::iter::once(automatic).chain(found) {
+                    let a = row(ui, ROW);
+                    let (tapped, down) = tap(ui, ("output", output), a, name);
+                    if down > 0.01 {
+                        ui.painter().fill(
+                            a.shrink2(vec2(8.0, 2.0)),
+                            14.0,
+                            Color::white(0.08 * down),
+                        );
+                    }
+                    let on = output == chosen;
+                    let color = if on { ACCENT } else { WHITE };
+                    ui.painter()
+                        .icon(vec2(a.min.x + PAD + 12.0, a.center().y), 22.0, icon, color);
+                    text(
+                        ui,
+                        sub(a, PAD + 38.0, 0.0, a.width() - PAD * 2.0 - 70.0, a.height()),
+                        name,
+                        15.5,
+                        Weight::Semibold,
+                        color,
+                    );
+                    if on {
+                        let at = vec2(a.max.x - PAD - 10.0, a.center().y);
+                        ui.painter().icon(at, 20.0, Icon::Check, ACCENT);
+                    }
+                    if tapped {
+                        self.deck.set_output(output);
+                        self.show_audio_outputs = false;
+                        ui.ctx.request_relayout();
+                    }
+                }
+            });
+        });
     }
 
     fn controls(&mut self, ui: &mut Ui, card: Rect, t: usize) {

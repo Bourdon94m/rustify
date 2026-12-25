@@ -36,6 +36,8 @@ pub struct Deck {
     pub duck: bool,
     moving: Option<Instant>,
     pub streaming: Option<Arc<Streaming>>,
+    /// The id of the chosen output. `None` leaves the choice to the system.
+    output: Option<i32>,
 }
 
 impl Default for Deck {
@@ -47,6 +49,7 @@ impl Default for Deck {
             duck: false,
             moving: None,
             streaming: None,
+            output: None,
         }
     }
 }
@@ -54,12 +57,17 @@ impl Default for Deck {
 const SETTLE: Duration = Duration::from_millis(700);
 const DUCKED: f32 = 0.25;
 
-fn open(path: &Path, seconds: f32, eq: Arc<EqShared>) -> Receiver<Result<Player, String>> {
+fn open(
+    path: &Path,
+    seconds: f32,
+    eq: Arc<EqShared>,
+    output: Option<String>,
+) -> Receiver<Result<Player, String>> {
     let (send, receive) = channel();
     let path = path.to_owned();
     std::thread::spawn(move || {
         let made = StreamDecoder::file(&path).and_then(|reader| {
-            let player = Player::play_decoder(reader, 0, None, eq, 1.0, "Rustify")?;
+            let player = Player::play_decoder(reader, 0, output.as_deref(), eq, 1.0, "Rustify")?;
             player.pause();
             if seconds > 0.0 {
                 player.seek_ms((seconds * 1000.0) as u64)?;
@@ -76,6 +84,7 @@ fn open_streaming(
     seconds: f32,
     eq: Arc<EqShared>,
     streaming: Arc<Streaming>,
+    output: Option<String>,
 ) -> Receiver<Result<Player, String>> {
     let (send, receive) = channel();
     let uri = uri.to_owned();
@@ -83,7 +92,7 @@ fn open_streaming(
         let made = streaming.fetch(&uri).and_then(|data| {
             StreamDecoder::audio(data)
                 .and_then(|reader| {
-                    let player = Player::play_decoder(reader, 0, None, eq, 1.0, "Rustify")?;
+                    let player = Player::play_decoder(reader, 0, output.as_deref(), eq, 1.0, "Rustify")?;
                     player.pause();
                     if seconds > 0.0 {
                         player.seek_ms((seconds * 1000.0) as u64).map_err(|e| e)?;
@@ -99,6 +108,19 @@ fn open_streaming(
 impl Deck {
     pub fn eq(&self) -> &Arc<EqShared> {
         &self.eq
+    }
+
+    pub fn output(&self) -> Option<i32> {
+        self.output
+    }
+
+    /// Sends the sound to another output. An open stream is closed, and the next
+    /// [`Deck::sync`] opens one there, where the song was.
+    pub fn set_output(&mut self, output: Option<i32>) {
+        if self.output != output {
+            self.output = output;
+            self.release();
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -244,11 +266,13 @@ impl Deck {
     }
 
     fn start_track(&mut self, id: &TrackId, seconds: f32) {
+        // How cpal writes the id of an AAudio device.
+        let output = self.output.map(|id| format!("aaudio:{id}"));
         let receiver = match id {
-            TrackId::Path(path) => open(path, seconds, self.eq.clone()),
+            TrackId::Path(path) => open(path, seconds, self.eq.clone(), output),
             TrackId::Uri(uri) => {
                 if let Some(streaming) = &self.streaming {
-                    open_streaming(uri, seconds, self.eq.clone(), streaming.clone())
+                    open_streaming(uri, seconds, self.eq.clone(), streaming.clone(), output)
                 } else {
                     return;
                 }

@@ -9,13 +9,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use jni::objects::{JClass, JObject, JValue};
+use jni::objects::{JClass, JObject, JString, JValue};
 use jni::refs::Global;
 use jni::{JavaVM, jni_sig, jni_str};
 use rust_glass::context::HostCommand;
 use rust_glass::prelude::*;
 use rust_glass::{AndroidApp, Waker};
 
+use crate::device::{AudioOutput, parse_audio_outputs};
 use crate::session::{Command, Status};
 use crate::{Rustify, art, platform, saved};
 
@@ -240,6 +241,30 @@ fn show(status: &Status, changed: Option<Option<PathBuf>>) {
     if let Err(e) = done {
         eprintln!("rustify: cannot show the player: {e}");
     }
+}
+
+/// The outputs Android has right now. Empty when it cannot be asked.
+pub(crate) fn audio_outputs() -> Vec<AudioOutput> {
+    let Some(class) = SERVICE.get() else {
+        return Vec::new();
+    };
+    JavaVM::singleton()
+        .and_then(|vm| {
+            vm.attach_current_thread(|env| -> jni::errors::Result<Vec<AudioOutput>> {
+                let json = env
+                    .call_static_method(
+                        class,
+                        jni_str!("getAudioOutputs"),
+                        jni_sig!("()Ljava/lang/String;"),
+                        &[],
+                    )?
+                    .l()?;
+                let json = env.cast_local::<JString>(json)?.try_to_string(env)?;
+                Ok(parse_audio_outputs(&json))
+            })
+        })
+        .inspect_err(|e| eprintln!("rustify: cannot list the audio outputs: {e}"))
+        .unwrap_or_default()
 }
 
 /// `PlayerService.nativeCommand`. Only queues, so that the Java main thread never waits.

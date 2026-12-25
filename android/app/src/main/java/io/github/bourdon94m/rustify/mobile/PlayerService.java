@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
@@ -24,6 +25,10 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.nio.ByteBuffer;
 
@@ -376,5 +381,56 @@ public final class PlayerService extends Service {
         session.release();
         getSystemService(NotificationManager.class).cancel(NOTIFICATION);
         super.onDestroy();
+    }
+
+    /**
+     * The outputs music can be sent to, as a JSON array of {"id", "type", "name"}. The id is
+     * the one AAudio takes. Bluetooth SCO is left out: it only carries calls.
+     */
+    static String getAudioOutputs() {
+        JSONArray outputs = new JSONArray();
+        AudioManager manager = context == null ? null : context.getSystemService(AudioManager.class);
+        if (manager == null) {
+            return outputs.toString();
+        }
+        for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            String kind;
+            // The product name of what is built in or on a wire is that of the phone.
+            boolean named = false;
+            switch (device.getType()) {
+                case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER:
+                    kind = "Phone speaker";
+                    break;
+                case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                    kind = "Wired headset";
+                    break;
+                case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+                    kind = "Headphones";
+                    break;
+                case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+                case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                case AudioDeviceInfo.TYPE_BLE_SPEAKER:
+                    kind = "Bluetooth";
+                    named = true;
+                    break;
+                case AudioDeviceInfo.TYPE_USB_DEVICE:
+                case AudioDeviceInfo.TYPE_USB_HEADSET:
+                    kind = "USB audio";
+                    named = true;
+                    break;
+                default:
+                    continue;
+            }
+            String product = named ? device.getProductName().toString() : "";
+            try {
+                outputs.put(new JSONObject()
+                        .put("id", device.getId())
+                        .put("type", device.getType())
+                        .put("name", product.isEmpty() ? kind : product));
+            } catch (JSONException e) {
+                Log.w(TAG, "cannot describe an audio output", e);
+            }
+        }
+        return outputs.toString();
     }
 }

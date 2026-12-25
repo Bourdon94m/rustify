@@ -54,6 +54,7 @@ impl Rustify {
         }
         if slide > 0.001 {
             self.player_screen(ctx, slide);
+            self.audio_output_sheet(ctx);
         }
     }
 

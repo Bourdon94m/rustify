@@ -176,3 +176,43 @@ impl Device {
         }
     }
 }
+
+/// Somewhere the phone can send the music.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AudioOutput {
+    /// The id Android and AAudio know it by. A device plugged in again gets a new one.
+    pub id: i32,
+    pub name: String,
+    pub kind: AudioOutputKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AudioOutputKind {
+    Speaker,
+    Wired,
+    Bluetooth,
+    Usb,
+}
+
+/// Reads what `PlayerService.getAudioOutputs` answers. What is not understood is left out.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+pub(crate) fn parse_audio_outputs(json: &str) -> Vec<AudioOutput> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+    list.iter()
+        .filter_map(|v| {
+            // The numbers of android.media.AudioDeviceInfo.
+            let kind = match v["type"].as_i64()? {
+                2 => AudioOutputKind::Speaker,
+                3 | 4 => AudioOutputKind::Wired,
+                8 | 26 | 27 => AudioOutputKind::Bluetooth,
+                11 | 22 => AudioOutputKind::Usb,
+                _ => return None,
+            };
+            Some(AudioOutput {
+                id: i32::try_from(v["id"].as_i64()?).ok()?,
+                name: v["name"].as_str()?.to_owned(),
+                kind,
+            })
+        })
+        .collect()
+}

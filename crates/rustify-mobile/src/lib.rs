@@ -166,6 +166,9 @@ pub struct Rustify {
     pub(crate) eq_effect: usize,
     like_toast_text: String,
     like_toast_at: Option<f64>,
+    /// The outputs found when the picker was last opened.
+    audio_outputs: Vec<device::AudioOutput>,
+    show_audio_outputs: bool,
 }
 
 impl Default for Rustify {
@@ -247,6 +250,8 @@ impl Rustify {
             eq_effect: 0,
             like_toast_text: String::new(),
             like_toast_at: None,
+            audio_outputs: Vec::new(),
+            show_audio_outputs: false,
         }
     }
 
@@ -291,6 +296,20 @@ impl Rustify {
         let s = Arc::new(Streaming::new(data_dir));
         self.deck.streaming = Some(s.clone());
         self.streaming = Some(s);
+    }
+
+    /// Asks the phone what it can play on. The preview has nothing to ask.
+    pub(crate) fn refresh_audio_outputs(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.audio_outputs = service::audio_outputs();
+        }
+        // A chosen device that is gone is forgotten.
+        if let Some(chosen) = self.deck.output()
+            && !self.audio_outputs.iter().any(|o| o.id == chosen)
+        {
+            self.deck.set_output(None);
+        }
     }
 
     /// Whether there is an audio stream, or one on its way.
@@ -1250,6 +1269,10 @@ impl Rustify {
     /// At the first page there is nowhere left to go: a phone leaves the app
     /// running behind, and the preview does nothing.
     fn back(&mut self, ctx: &mut Context) {
+        if std::mem::take(&mut self.show_audio_outputs) {
+            ctx.request_relayout();
+            return;
+        }
         if self.spotify_detail.is_some() {
             self.spotify_detail = None;
             if let Some(id) = self.spotify_detail_cover.take() {
