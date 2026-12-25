@@ -1204,7 +1204,9 @@ impl Renderer {
     pub(crate) fn upload_image(&mut self, u: crate::context::ImageUpload) {
         let Some(data) = u.nv12 else {
             let id = self.add_image(u.w, u.h, &u.rgba);
-            debug_assert_eq!(id, u.id);
+            if id != u.id {
+                log::error!("[gpu] ImageId desync: context={:?} renderer={id:?} (renderer.next={})", u.id, self.next_image);
+            }
             return;
         };
         let (w,h) = (u.w,u.h);
@@ -1672,6 +1674,10 @@ impl Renderer {
     /// does, so frame timings measure the whole window.
     pub fn set_full_redraw(&mut self, on: bool) {
         self.full_redraw = on;
+    }
+
+    pub fn invalidate_damage(&mut self) {
+        self.damage.valid = false;
     }
 
     /// Measurements are still in flight.

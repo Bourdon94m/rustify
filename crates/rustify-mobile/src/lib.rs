@@ -147,7 +147,9 @@ pub struct Rustify {
     restored_cover_receiver: Option<Receiver<(usize, Vec<u8>)>>,
     pub(crate) user_profile: Option<rustify_core::actions::UserProfile>,
     pub(crate) profile_avatar: Option<ImageId>,
+    profile_avatar_bytes: Option<Vec<u8>>,
     needs_image_refresh: bool,
+    refresh_frames: u8,
     profile_loading: bool,
     profile_loaded: bool,
     profile_receiver: Option<Receiver<Result<rustify_core::actions::UserProfile, String>>>,
@@ -226,7 +228,9 @@ impl Rustify {
             restored_cover_receiver: None,
             user_profile: None,
             profile_avatar: None,
+            profile_avatar_bytes: None,
             needs_image_refresh: false,
+            refresh_frames: 0,
             profile_loading: false,
             profile_loaded: false,
             profile_receiver: None,
@@ -295,6 +299,7 @@ impl Rustify {
     }
 
     /// Lets go of what belonged to a window that is gone, before another is set up.
+    /// Called on fresh Context/Renderer creation — old ImageIds are invalid.
     pub fn window_opened(&mut self) {
         self.art = art::Art::default();
         self.clock = None;
@@ -303,6 +308,11 @@ impl Rustify {
         if let Some(device) = &mut self.device {
             device.reopen();
         }
+        // Old ImageIds belong to a destroyed renderer — discard without
+        // ctx.remove_image() so they don't collide with new allocations.
+        self.art_cache.clear_stale_ids();
+        self.spotify_detail_cover = None;
+        self.profile_avatar = None;
     }
 
     /// Brings the sound and the state in line, as [`deck::Deck::sync`] does.
@@ -316,15 +326,46 @@ impl Rustify {
     }
 
     fn refresh_all_images(&mut self, ctx: &mut Context) {
-        log::info!("[lifecycle] refresh_all_images: home={}", self.spotify_home.is_some());
+        let cached = self.art_cache.len();
 
-        self.art_cache.clear(ctx);
+        if cached > 0 {
+            // GPU textures invalidated by Android suspend — re-upload from memory.
+            self.art_cache.reupload(ctx);
+        }
+
         if let Some(id) = self.spotify_detail_cover { ctx.remove_image(id); }
-        if let Some(id) = self.profile_avatar { ctx.remove_image(id); }
         self.spotify_detail_cover = None;
+        if let Some(data) = &self.spotify_detail_cover_bytes {
+            let side = 640_u32;
+            if let Ok(img) = image::load_from_memory(data) {
+                let square = img
+                    .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                    .into_rgba8();
+                self.spotify_detail_cover = Some(ctx.add_image(side, side, square.into_raw()));
+            }
+        }
+        if let Some(id) = self.profile_avatar { ctx.remove_image(id); }
         self.profile_avatar = None;
+        if let Some(data) = &self.profile_avatar_bytes {
+            let side = 128_u32;
+            if let Ok(img) = image::load_from_memory(data) {
+                let square = img
+                    .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
+                    .into_rgba8();
+                self.profile_avatar = Some(ctx.add_image(side, side, square.into_raw()));
+            }
+        }
         self.spotify_detail_cover_receiver = None;
 
+        let library = &self.playback.library;
+        self.art.load(ctx, library.liked(), art::drawn(library));
+        self.reapply_online_covers(ctx);
+
+        self.request_visible_images();
+        ctx.request_relayout();
+    }
+
+    fn request_visible_images(&mut self) {
         let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
         let visible = art_cache::VisibleData {
             home: self.spotify_home.as_ref(),
@@ -335,7 +376,6 @@ impl Rustify {
         };
         self.art_cache.request_all_visible(&visible, cache_dir.clone());
 
-        // Re-request detail page images.
         if let Some(detail) = &self.spotify_detail {
             let mut urls = Vec::new();
             match detail {
@@ -365,8 +405,6 @@ impl Rustify {
                 self.art_cache.request(urls, cache_dir);
             }
         }
-
-        ctx.request_relayout();
     }
 
     fn advance(&mut self, ctx: &mut Context) {
@@ -414,6 +452,7 @@ impl Rustify {
         if !self.library_loaded_once && !self.library_loading {
             if let Some(s) = &self.streaming {
                 if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.preload_cached_urls("library", "library_urls.json");
                     self.load_spotify_library();
                     self.library_loaded_once = true;
                 }
@@ -422,6 +461,7 @@ impl Rustify {
         if !self.browse_loaded_once && !self.browse_loading {
             if let Some(s) = &self.streaming {
                 if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.preload_cached_urls("browse", "browse_urls.json");
                     self.load_browse_cards();
                     self.browse_loaded_once = true;
                 }
@@ -430,6 +470,7 @@ impl Rustify {
         if !self.recents_loaded_once && !self.recents_loading {
             if let Some(s) = &self.streaming {
                 if matches!(s.login_state(), streaming::LoginState::LoggedIn { .. }) {
+                    self.preload_cached_urls("recents", "recents_urls.json");
                     self.load_recents();
                     self.recents_loaded_once = true;
                 }
@@ -500,16 +541,44 @@ impl Rustify {
         let path = s.img_cache_dir().join("home_data.json");
         let Ok(json) = std::fs::read_to_string(&path) else { return };
         let Ok(data) = serde_json::from_str::<catalog::HomeData>(&json) else { return };
-        log::info!("[home-cache] loaded {} sections", data.sections.len());
+        let cache_dir = s.img_cache_dir();
+        let mut preloaded = 0u32;
+        for sec in data.sections.iter().take(3) {
+            for card in &sec.cards {
+                if let Some(url) = card.art.pick(640) {
+                    if self.art_cache.get(&url).is_some() { continue; }
+                    let cache_file = cache_dir.join(img_cache_key(&url));
+                    if let Ok(bytes) = std::fs::read(&cache_file) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let sq = img.resize_to_fill(300, 300, image::imageops::FilterType::Triangle).into_rgba8();
+                            let raw = sq.into_raw();
+                            let id = ctx.add_image(300, 300, raw);
+                            self.art_cache.insert_direct(url, id, bytes);
+                            preloaded += 1;
+                        }
+                    }
+                }
+            }
+        }
         let urls: Vec<String> = data.sections.iter()
             .flat_map(|s| s.cards.iter().filter_map(|c| c.art.pick(640)))
             .collect();
         self.spotify_home = Some(data);
         if !urls.is_empty() {
-            let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
-            self.art_cache.request(urls, cache_dir);
+            let cd = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
+            self.art_cache.request(urls, cd);
         }
         ctx.request_relayout();
+    }
+
+    fn preload_cached_urls(&mut self, name: &str, file: &str) {
+        let Some(s) = &self.streaming else { return };
+        let path = s.img_cache_dir().join(file);
+        let Ok(json) = std::fs::read_to_string(&path) else { return };
+        let Ok(urls) = serde_json::from_str::<Vec<String>>(&json) else { return };
+        log::info!("[{name}-cache] requesting {} urls async", urls.len());
+        let cd = Some(s.img_cache_dir().to_owned());
+        self.art_cache.request(urls, cd);
     }
 
     /// Starts loading Spotify home data on a background thread.
@@ -534,15 +603,6 @@ impl Rustify {
         let Some(rx) = &self.home_receiver else { return };
         match rx.try_recv() {
             Ok(Ok(data)) => {
-                log::info!("[home-net] received {} sections", data.sections.len());
-                for (si, sec) in data.sections.iter().enumerate().take(5) {
-                    log::info!("[home-net] section[{si}] = {}", sec.title);
-                    for (ci, card) in sec.cards.iter().enumerate().take(4) {
-                        let url = card.art.pick(640).unwrap_or_default();
-                        let tail = &url[url.len().saturating_sub(30)..];
-                        log::info!("[home-net]   card[{ci}] title={} url=...{tail}", card.title);
-                    }
-                }
                 if let Some(s) = &self.streaming {
                     let path = s.img_cache_dir().join("home_data.json");
                     if let Ok(json) = serde_json::to_string(&data) {
@@ -595,6 +655,12 @@ impl Rustify {
                 let urls: Vec<String> = data.items.iter()
                     .filter_map(|item| item.art.pick(640))
                     .collect();
+                if let Some(s) = &self.streaming {
+                    let path = s.img_cache_dir().join("library_urls.json");
+                    if let Ok(json) = serde_json::to_string(&urls) {
+                        let _ = std::fs::write(path, json);
+                    }
+                }
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
                     self.art_cache.request(urls, cache_dir);
@@ -638,6 +704,12 @@ impl Rustify {
                 let urls: Vec<String> = cards.iter()
                     .filter_map(|card| card.art.pick(640))
                     .collect();
+                if let Some(s) = &self.streaming {
+                    let path = s.img_cache_dir().join("browse_urls.json");
+                    if let Ok(json) = serde_json::to_string(&urls) {
+                        let _ = std::fs::write(path, json);
+                    }
+                }
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
                     self.art_cache.request(urls, cache_dir);
@@ -681,6 +753,12 @@ impl Rustify {
                 let urls: Vec<String> = data.items.iter()
                     .filter_map(|item| item.art.pick(640))
                     .collect();
+                if let Some(s) = &self.streaming {
+                    let path = s.img_cache_dir().join("recents_urls.json");
+                    if let Ok(json) = serde_json::to_string(&urls) {
+                        let _ = std::fs::write(path, json);
+                    }
+                }
                 if !urls.is_empty() {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
                     self.art_cache.request(urls, cache_dir);
@@ -763,6 +841,7 @@ impl Rustify {
                         .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
                         .into_rgba8();
                     self.profile_avatar = Some(ctx.add_image(side, side, square.into_raw()));
+                    self.profile_avatar_bytes = Some(data);
                 }
                 self.profile_avatar_receiver = None;
                 ctx.request_relayout();
@@ -1194,7 +1273,6 @@ impl App for Rustify {
         self.window_created(&window);
         if cfg!(target_os = "android") {
             self.needs_image_refresh = true;
-            log::info!("[lifecycle] host_window: scheduling image refresh");
         }
     }
 
@@ -1230,6 +1308,7 @@ impl App for Rustify {
         if self.needs_image_refresh {
             self.needs_image_refresh = false;
             self.refresh_all_images(ctx);
+            self.refresh_frames = 5;
         }
         self.advance(ctx);
         self.screens(ctx);
@@ -1239,6 +1318,12 @@ impl App for Rustify {
         self.show_like_toast(ctx);
         if self.playback.playing {
             ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        // Keep the frame loop alive while login or image loading is in progress,
+        // or for a few frames after image refresh to fill all swapchain buffers.
+        if self.spotify_home.is_none() || self.art_cache.has_pending() || self.refresh_frames > 0 {
+            if self.refresh_frames > 0 { self.refresh_frames -= 1; }
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 

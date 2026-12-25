@@ -621,7 +621,9 @@ impl<A: App> Host<A> {
                 // Makes the first frame configure the surface.
                 p.config.width = 0;
                 self.app.host_window(window.clone());
-                let Parked { gpu, config, renderer } = p;
+                let Parked { gpu, config, mut renderer } = p;
+                // GPU texture contents are stale after suspend; force a full redraw.
+                if let Some(r) = &mut renderer { r.invalidate_damage(); }
                 self.live = Some(Live { window, gpu, surface, config, renderer, raster: None, corner, cursor: Cursor::Default, access, ime: None });
             }
             Err(e) => {

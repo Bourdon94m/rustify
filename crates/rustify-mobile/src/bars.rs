@@ -50,7 +50,11 @@ impl Rustify {
         let area = Rect::from_center_size(center, vec2(TABS_WIDE, TABS));
         let again = ctx.input.released && area.contains(ctx.input.press_origin);
         if changed || again {
+            self.spotify_detail = None;
             self.nav.select(all[chosen]);
+            if again {
+                self.request_visible_images();
+            }
             ctx.request_relayout();
         }
         if self.playback.current().is_some() {
