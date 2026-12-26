@@ -28,6 +28,25 @@ fn with_activity<T>(
     .ok()
 }
 
+/// Reads `android.os.Build` fields and tells `rustify-core` what device this is.
+pub(crate) fn set_device_identity(app: &AndroidApp) {
+    with_activity(app, |env, _| {
+        let build = jni_str!("android/os/Build");
+        let model = env
+            .get_static_field(build, jni_str!("MODEL"), jni_sig!("Ljava/lang/String;"))?
+            .l()?;
+        let model = env.cast_local::<JString>(model)?.try_to_string(env)?;
+
+        let ver = jni_str!("android/os/Build$VERSION");
+        let sdk = env
+            .get_static_field(ver, jni_str!("SDK_INT"), jni_sig!("I"))?
+            .i()?;
+
+        rustify_core::client::set_android_device(&model, sdk);
+        Ok(())
+    });
+}
+
 /// The shared storage of the user, `/storage/emulated/0` for the first one.
 pub(crate) fn shared_storage(app: &AndroidApp) -> Option<PathBuf> {
     with_activity(app, |env, _| {

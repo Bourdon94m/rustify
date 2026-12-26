@@ -57,6 +57,7 @@ pub(crate) fn run(android: AndroidApp) {
     {
         let _ = SERVICE.set(class);
     }
+    platform::set_device_identity(&android);
     let phone = Box::new(platform::Phone(android.clone()));
     let mut first = false;
     let (app, _) = APP.get_or_init(|| {

@@ -8,6 +8,39 @@ use rustify_proto::USER_AGENT as SPOTIFY_UA;
 pub const SPOTIFY_DESKTOP_VERSION: &str = rustify_proto::DESKTOP_VERSION;
 pub const SPOTIFY_USER_AGENT: &str = SPOTIFY_UA;
 
+const ANDROID_APP_VERSION: &str = "8.9.98.488";
+
+static ANDROID_IDENTITY: std::sync::OnceLock<AndroidIdentity> = std::sync::OnceLock::new();
+
+struct AndroidIdentity {
+    user_agent: String,
+}
+
+/// Call once at startup on Android with the real device info from `android.os.Build`.
+pub fn set_android_device(model: &str, sdk: i32) {
+    let ua = format!("Spotify/{ANDROID_APP_VERSION} Android/{sdk} ({model})");
+    let _ = ANDROID_IDENTITY.set(AndroidIdentity { user_agent: ua });
+}
+
+pub fn app_platform() -> &'static str {
+    if cfg!(target_os = "android") { "Android" } else { "Win32" }
+}
+
+pub fn app_version() -> &'static str {
+    if cfg!(target_os = "android") { ANDROID_APP_VERSION } else { SPOTIFY_DESKTOP_VERSION }
+}
+
+pub fn user_agent() -> &'static str {
+    if cfg!(target_os = "android") {
+        ANDROID_IDENTITY
+            .get()
+            .map(|id| id.user_agent.as_str())
+            .unwrap_or("Spotify/8.9.98.488 Android/34 (Android)")
+    } else {
+        SPOTIFY_UA
+    }
+}
+
 static ACCEPT_LANGUAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Sets the `Accept-Language` sent to Spotify, so its labels come back in the UI's language.
@@ -102,9 +135,9 @@ impl ApiClient {
                     .get(url)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(ACCEPT, "application/json")
-                    .header(USER_AGENT, SPOTIFY_UA)
-                    .header("App-Platform", "Win32")
-                    .header("Spotify-App-Version", SPOTIFY_DESKTOP_VERSION);
+                    .header(USER_AGENT, user_agent())
+                    .header("App-Platform", app_platform())
+                    .header("Spotify-App-Version", app_version());
                 if let Some(lang) = accept_language() {
                     req = req.header(reqwest::header::ACCEPT_LANGUAGE, lang);
                 }
@@ -124,9 +157,9 @@ impl ApiClient {
                 let mut req = self.http
                     .get(url)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .header(USER_AGENT, SPOTIFY_UA)
-                    .header("App-Platform", "Win32")
-                    .header("Spotify-App-Version", SPOTIFY_DESKTOP_VERSION);
+                    .header(USER_AGENT, user_agent())
+                    .header("App-Platform", app_platform())
+                    .header("Spotify-App-Version", app_version());
                 for (key, value) in headers {
                     req = req.header(*key, *value);
                 }
@@ -144,9 +177,9 @@ impl ApiClient {
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(ACCEPT, "application/json")
                     .header(CONTENT_TYPE, "application/json")
-                    .header(USER_AGENT, SPOTIFY_UA)
-                    .header("App-Platform", "Win32")
-                    .header("Spotify-App-Version", SPOTIFY_DESKTOP_VERSION);
+                    .header(USER_AGENT, user_agent())
+                    .header("App-Platform", app_platform())
+                    .header("Spotify-App-Version", app_version());
                 if let Some(lang) = accept_language() {
                     req = req.header(reqwest::header::ACCEPT_LANGUAGE, lang);
                 }
@@ -178,7 +211,7 @@ impl ApiClient {
                     req = req.header(*k, *v);
                 }
                 if !has_ua {
-                    req = req.header(USER_AGENT, SPOTIFY_UA);
+                    req = req.header(USER_AGENT, user_agent());
                 }
                 req.body((*body).clone())
             })
@@ -200,7 +233,7 @@ impl ApiClient {
             req = req.header(*k, *v);
         }
         if !has_ua {
-            req = req.header(USER_AGENT, SPOTIFY_UA);
+            req = req.header(USER_AGENT, user_agent());
         }
         let resp = req.send().await?;
         decode_bytes(resp).await
@@ -236,7 +269,7 @@ impl ApiClient {
 
 fn build_http() -> reqwest::Client {
     crate::proxy::client_builder()
-        .user_agent(SPOTIFY_UA)
+        .user_agent(user_agent())
         .build()
         .expect("build reqwest client")
 }

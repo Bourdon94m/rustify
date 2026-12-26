@@ -2,7 +2,7 @@
 //! session persistence. Access/refresh tokens stay under `%LOCALAPPDATA%`,
 //! never in the repository or logs.
 
-use crate::client::SPOTIFY_USER_AGENT;
+use crate::client::{app_platform, user_agent};
 use crate::error::SpotifyError;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -231,7 +231,7 @@ fn now_ms() -> u64 {
 /// the user at `verification_uri_complete` before polling the token endpoint.
 pub async fn start_device_login(scope: &str) -> Result<DeviceCode, SpotifyError> {
     let client = crate::proxy::client_builder()
-        .user_agent(SPOTIFY_USER_AGENT)
+        .user_agent(user_agent())
         .build()?;
     let body = format!(
         "client_id={}&scope={}",
@@ -309,7 +309,7 @@ pub fn poll_retryable(err: &SpotifyError) -> bool {
 /// Polls the token endpoint for a pending device code.
 pub async fn poll_device_token(device_code: &str) -> Result<DevicePoll, SpotifyError> {
     let client = crate::proxy::client_builder()
-        .user_agent(SPOTIFY_USER_AGENT)
+        .user_agent(user_agent())
         .build()?;
     let body = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={}&client_id={}",
@@ -488,7 +488,7 @@ mod tests {
 /// when `api.spotify.com` rate-limits this client.
 pub async fn fetch_current_username(access_token: &str) -> Option<String> {
     let client = crate::proxy::client_builder()
-        .user_agent(SPOTIFY_USER_AGENT)
+        .user_agent(user_agent())
         .build()
         .ok()?;
     if let Ok(resp) = client
@@ -511,7 +511,7 @@ pub async fn fetch_current_username(access_token: &str) -> Option<String> {
         .get("https://spclient.wg.spotify.com/playlist/v2/playlist/37i9dQZF1F5p3rmiWPIYgZ?format=json")
         .bearer_auth(access_token)
         .header("Accept", "application/json")
-        .header("App-Platform", "Win32")
+        .header("App-Platform", app_platform())
         .send()
         .await
         .ok()?;

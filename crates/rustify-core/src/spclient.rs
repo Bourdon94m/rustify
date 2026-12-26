@@ -7,7 +7,7 @@ use crate::proto::{
 };
 use serde_json::Value;
 use rustify_proto::endpoints::*;
-use rustify_proto::{DESKTOP_VERSION, USER_AGENT as DESKTOP_USER_AGENT};
+use rustify_proto::DESKTOP_VERSION;
 use rustify_audio::GrowingAudio;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -472,7 +472,7 @@ impl SpClient {
                 &[
                     ("Content-Type", "application/x-protobuf"),
                     ("Accept", "application/json"),
-                    ("App-Platform", "Win32"),
+                    ("App-Platform", crate::client::app_platform()),
                 ],
             )
             .await?;
@@ -567,8 +567,9 @@ impl SpClient {
         } else {
             format!("{PATH_STORAGE_RESOLVE_AUDIO}{file_id_hex}")
         };
+        let platform = if cfg!(target_os = "android") { 30 } else { 39 };
         let url = format!(
-            "{SPCLIENT_BASE}{path}?version=10000000&product=9&platform=39&alt=json"
+            "{SPCLIENT_BASE}{path}?version=10000000&product=9&platform={platform}&alt=json"
         );
         self.api.get_json(&url).await
     }
@@ -579,8 +580,9 @@ impl SpClient {
         format: u32,
         file_id_hex: &str,
     ) -> Result<Value, SpotifyError> {
+        let platform = if cfg!(target_os = "android") { 30 } else { 39 };
         let url = format!(
-            "{SPCLIENT_BASE}{PATH_STORAGE_RESOLVE_AUDIO}interactive/{format}/{file_id_hex}?version=10000000&product=9&platform=39&alt=json"
+            "{SPCLIENT_BASE}{PATH_STORAGE_RESOLVE_AUDIO}interactive/{format}/{file_id_hex}?version=10000000&product=9&platform={platform}&alt=json"
         );
         self.api.get_json(&url).await
     }
@@ -606,7 +608,7 @@ impl SpClient {
                 .get_public_bytes(
                     url,
                     &[
-                        ("User-Agent", DESKTOP_USER_AGENT),
+                        ("User-Agent", crate::client::user_agent()),
                         ("Range", "bytes=0-"),
                     ],
                 )
@@ -796,7 +798,7 @@ impl SpClient {
                 &[
                     ("Content-Type", "application/protobuf"),
                     ("Accept", "application/protobuf"),
-                    ("App-Platform", "Win32"),
+                    ("App-Platform", crate::client::app_platform()),
                 ],
             )
             .await
