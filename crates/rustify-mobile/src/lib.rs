@@ -135,6 +135,7 @@ pub struct Rustify {
     pub(crate) spotify_library: Option<catalog::LibraryV3>,
     pub(crate) library_loading: bool,
     library_loaded_once: bool,
+    library_refresh_at: Option<f64>,
     library_receiver: Option<Receiver<Result<catalog::LibraryV3, String>>>,
     pub(crate) library_filter: usize,
     pub(crate) browse_cards: Option<Vec<catalog::BrowseCard>>,
@@ -233,6 +234,7 @@ impl Rustify {
             spotify_library: None,
             library_loading: false,
             library_loaded_once: false,
+            library_refresh_at: None,
             library_receiver: None,
             library_filter: 0,
             browse_cards: None,
@@ -483,6 +485,12 @@ impl Rustify {
         self.poll_spotify_home(ctx);
         self.poll_spotify_detail(ctx);
         self.poll_spotify_library(ctx);
+        if let Some(at) = self.library_refresh_at {
+            if ctx.time >= at && !self.library_loading {
+                self.library_refresh_at = None;
+                self.load_spotify_library();
+            }
+        }
         self.poll_browse_cards(ctx);
         self.poll_recents(ctx);
         self.poll_lyrics(ctx);
@@ -723,6 +731,12 @@ impl Rustify {
                     let cache_dir = self.streaming.as_ref().map(|s| s.img_cache_dir().to_owned());
                     self.art_cache.request(urls, cache_dir);
                 }
+                self.follow_overrides.retain(|uri, &mut v| {
+                    let in_lib = data.items.iter().any(|i| {
+                        i.kind == catalog::LibraryKind::Artist && i.uri == *uri
+                    });
+                    if v { !in_lib } else { in_lib }
+                });
                 self.spotify_library = Some(data);
                 self.library_loading = false;
                 self.library_receiver = None;
@@ -1088,6 +1102,7 @@ impl Rustify {
                 self.follow_overrides.insert(uri.to_owned(), true);
             }
             self.like_toast_at = Some(time);
+            self.library_refresh_at = Some(time + 1.0);
         }
     }
 
