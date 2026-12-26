@@ -1038,6 +1038,7 @@ impl Rustify {
                 }
             }
         }
+        self.library_loaded_once = false;
     }
 
     pub(crate) fn open_spotify_detail(&mut self, uri: &str) {
