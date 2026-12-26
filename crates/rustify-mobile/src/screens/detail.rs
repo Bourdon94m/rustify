@@ -315,11 +315,42 @@ impl Rustify {
 
         let following = self.is_following_artist(&page.uri);
         let label = if following { "Following" } else { "Follow" };
-        let btn = padded_row(ui, TOUCH);
-        let w = ui.ctx.measure(label, 14.0, Weight::Semibold).x + 30.0;
-        let btn_rect = sub(btn, 0.0, 0.0, w, TOUCH);
-        if chip(ui, "artist-follow", btn_rect, label, following) {
+        let icon = if following { Icon::Check } else { Icon::Plus };
+        let btn = padded_row(ui, 36.0);
+        let text_w = ui.ctx.measure(label, 14.0, Weight::Semibold).x;
+        let w = text_w + 51.0;
+        let btn_rect = sub(btn, 0.0, 0.0, w, 36.0);
+        let (tapped, down) = tap(ui, "artist-follow", btn_rect, label);
+        let b = btn_rect.shrink(1.5 * down);
+        let t = ui.ctx.animate_bool(
+            ui.make_id("follow-anim"),
+            following,
+            Tuning::SNAP,
+        );
+        let bg_off = Color::white(0.13);
+        let bg_on = WHITE;
+        let fg_off = WHITE;
+        let fg_on = Color::hex(0x121212);
+        let bg = bg_off.lerp(bg_on, t);
+        let fg = fg_off.lerp(fg_on, t);
+        ui.painter().fill(b, Corner::Capsule, bg);
+        ui.painter().stroke(b, Corner::Capsule, 1.0, Color::white(0.13));
+        let center_x = b.center().x;
+        let half_content = (text_w + 23.0) * 0.5;
+        ui.painter().icon(
+            vec2(center_x - half_content + 9.0, b.center().y),
+            18.0,
+            icon,
+            fg,
+        );
+        let text_rect = Rect {
+            min: vec2(center_x - half_content + 23.0, b.min.y),
+            max: vec2(b.max.x - 8.0, b.max.y),
+        };
+        centered(ui, text_rect, label, 14.0, Weight::Semibold, fg);
+        if tapped {
             self.toggle_follow_artist(&page.uri, &page.name, following, ui.ctx.time);
+            ui.ctx.request_relayout();
         }
 
         // Top tracks.

@@ -181,6 +181,8 @@ pub struct Rustify {
     mini_dismissing: bool,
     /// Interactive drag of the player: 0.0 = mini, 1.0 = full screen. `None` = not dragging.
     player_drag: Option<f32>,
+    /// Local overrides for follow state until the library refreshes.
+    follow_overrides: std::collections::HashMap<String, bool>,
 }
 
 impl Default for Rustify {
@@ -271,6 +273,7 @@ impl Rustify {
             mini_swipe_x: 0.0,
             mini_dismissing: false,
             player_drag: None,
+            follow_overrides: std::collections::HashMap::new(),
         }
     }
 
@@ -1061,6 +1064,9 @@ impl Rustify {
     }
 
     pub(crate) fn is_following_artist(&self, uri: &str) -> bool {
+        if let Some(&v) = self.follow_overrides.get(uri) {
+            return v;
+        }
         self.spotify_library
             .as_ref()
             .map_or(false, |lib| {
@@ -1075,12 +1081,13 @@ impl Rustify {
             if currently_following {
                 s.unfollow_artist(uri);
                 self.like_toast_text = format!("Unfollowed {name}");
+                self.follow_overrides.insert(uri.to_owned(), false);
             } else {
                 s.follow_artist(uri);
                 self.like_toast_text = format!("Following {name}");
+                self.follow_overrides.insert(uri.to_owned(), true);
             }
             self.like_toast_at = Some(time);
-            self.library_loaded_once = false;
         }
     }
 

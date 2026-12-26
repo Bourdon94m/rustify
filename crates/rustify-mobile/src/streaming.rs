@@ -483,9 +483,9 @@ impl Streaming {
             .as_ref()
             .map(|s| s.sp.api().clone());
         let Some(api) = api else { return };
-        let usernames = vec![uri.to_owned()];
+        let uris = vec![uri.to_owned()];
         self.rt.spawn(async move {
-            if let Err(e) = actions::follow_users(&api, &usernames).await {
+            if let Err(e) = actions::add_to_library(&api, &uris, None).await {
                 eprintln!("rustify: follow failed: {e}");
             }
         });
@@ -499,9 +499,9 @@ impl Streaming {
             .as_ref()
             .map(|s| s.sp.api().clone());
         let Some(api) = api else { return };
-        let usernames = vec![uri.to_owned()];
+        let uris = vec![uri.to_owned()];
         self.rt.spawn(async move {
-            if let Err(e) = actions::unfollow_users(&api, &usernames).await {
+            if let Err(e) = actions::remove_from_library(&api, &uris).await {
                 eprintln!("rustify: unfollow failed: {e}");
             }
         });
